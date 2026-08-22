@@ -1,0 +1,131 @@
+// Models ported from edamagit src/models/*
+export interface Commit {
+  hash: string;
+  message: string; // subject line
+  parents: string[];
+  authorName?: string;
+  authorEmail?: string;
+  authorDate?: string;
+  body?: string;
+}
+
+export interface Ref {
+  name: string;
+  commit?: string;
+  type: RefType;
+  remote?: string;
+}
+
+export enum RefType { Head = 0, RemoteHead = 1, Tag = 2 }
+
+export interface MagitChangeHunk {
+  diff: string;
+  diffHeader: string;
+  file: string;
+}
+
+export interface MagitChange {
+  file: string; // relative path
+  oldFile?: string; // for renames
+  status: ChangeStatus;
+  hunks?: MagitChangeHunk[];
+  diff?: string;
+  unmerged?: boolean;
+}
+
+export enum ChangeStatus {
+  Modified = 'M',
+  Added = 'A',
+  Deleted = 'D',
+  Renamed = 'R',
+  Copied = 'C',
+  Untracked = '?',
+  Unmerged = 'U',
+  TypeChanged = 'T'
+}
+
+export interface MagitUpstreamRef {
+  remote: string;
+  name: string;
+  hash?: string;
+  commit?: string;
+  ahead?: MagitCommitList;
+  behind?: MagitCommitList;
+  rebase?: boolean;
+}
+
+export interface MagitCommitList {
+  commits: Commit[];
+  truncated: boolean;
+}
+
+export interface MagitBranch extends Ref {
+  commitDetails?: Commit;
+  upstream?: MagitUpstreamRef;
+  pushRemote?: MagitUpstreamRef;
+  tag?: Ref;
+  ahead?: number;
+  behind?: number;
+}
+
+export interface Stash {
+  index: number;
+  hash: string;
+  message: string;
+}
+
+export interface MagitRemote {
+  name: string;
+  url?: string;
+  pushUrl?: string;
+  branches: Ref[];
+}
+
+export interface MagitMergingState {
+  mergingBranches: string[];
+  commits: Commit[];
+}
+
+export interface MagitRebasingState {
+  target: string;
+  onto: string;
+  done: Commit[];
+  todo: Commit[];
+  origHead: string;
+  interactive: boolean;
+}
+
+export interface MagitCherryPickingState { commits: Commit[] }
+export interface MagitRevertingState { commits: Commit[] }
+
+export interface MagitBisectState {
+  bad?: string;
+  good?: string;
+  log?: Commit[];
+}
+
+export interface MagitRepository {
+  root: string;
+  HEAD?: MagitBranch;
+  workingTreeChanges: MagitChange[];
+  indexChanges: MagitChange[];
+  mergeChanges: MagitChange[];
+  untrackedFiles: MagitChange[];
+  unpushedCommits: Commit[];
+  unpulledCommits: Commit[];
+  stashes: Stash[];
+  log: Commit[];
+  rebasingState?: MagitRebasingState;
+  mergingState?: MagitMergingState;
+  cherryPickingState?: MagitCherryPickingState;
+  revertingState?: MagitRevertingState;
+  bisectState?: MagitBisectState;
+  branches: Ref[];
+  remotes: MagitRemote[];
+  tags: Ref[];
+  refs: Ref[];
+  submodules: string[];
+  detached: boolean;
+  rebaseInProgress?: boolean;
+  mergeInProgress?: boolean;
+}

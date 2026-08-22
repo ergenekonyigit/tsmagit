@@ -1,0 +1,43 @@
+import { spawn, SpawnOptions } from 'child_process';
+import * as path from 'path';
+import * as fs from 'fs';
+
+export interface GitResult {
+  stdout: string;
+  stderr: string;
+  code: number;
+}
+
+export class GitError extends Error {
+  constructor(public result: GitResult, public args: string[]) {
+    super(`git ${args.join(' ')} failed (${result.code}): ${result.stderr.trim()}`);
+    this.name = 'GitError';
+  }
+}
+
+export function findRepoRoot(startDir?: string): string | undefined {
+  let dir = path.resolve(startDir ?? process.cwd());
+  while (true) {
+    if (fs.existsSync(path.join(dir, '.git'))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+export function gitRun(repoRoot: string, args: string[], input?: string): Promise<GitResult> {
+  return new Promise((resolve, reject) => {
+    const opts: SpawnOptions = { cwd: repoRoot, env: { ...process.env, GIT_PAGER: 'cat', PAGER: 'cat' } };
+    const child = spawn('git', args, opts);
+    let stdout = '', stderr = '';
+    child.stdout!.on('data', d => (stdout += d));
+    child.stderr!.on('data', d => (stderr += d));
+    if (input !== undefined) child.stdin!.end(input); else child.stdin!.end();
+    child.on('error', reject);
+    child.on('close', code => {
+      const result = { stdout, stderr, code: code ?? 0 };
+      if (code === 0) resolve(result);
+      else reject(new GitError(result, args));
+    });
+  });
+}

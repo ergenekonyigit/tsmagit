@@ -1,0 +1,21 @@
+{
+  "name": "tsmagit",
+  "version": "0.1.0",
+  "description": "A terminal port of Magit (It's Magit! for the rest of us) written in TypeScript",
+  "bin": { "tsmagit": "./bin/tsmagit.js" },
+  "main": "dist/cli.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -p tsconfig.json --watch",
+    "start": "npm run build && node dist/cli.js",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "engines": { "node": ">=18" },
+  "license": "GPL-3.0-or-later",
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.5.0",
+    "vitest": "^2.1.8"
+  }
+}
