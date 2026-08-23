@@ -263,7 +263,7 @@ export async function internalMagitStatus(root: string): Promise<MagitRepository
   await Promise.all(wtFiles.map(async f => {
     const diff = f.status === ChangeStatus.Untracked
       ? undefined
-      : await diffFile(root, ['diff', '--no-color', '--', f.file]);
+      : await diffFile(root, ['diff', '--no-color', '--unified=3', '--', f.file]);
     repo.workingTreeChanges.push(toMagitChange(root, f.file, f.status, diff, f.orig));
   }));
   await Promise.all(idxFiles.map(async f => {
