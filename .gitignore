@@ -1,2 +1,4 @@
 node_modules/
 dist/
+_refs/
+tsmagit-test*
