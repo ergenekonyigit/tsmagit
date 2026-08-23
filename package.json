@@ -7,7 +7,6 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "dev": "tsc -p tsconfig.json --watch",
-    "start": "npm run build && node dist/cli.js",
     "test": "vitest run",
     "test:watch": "vitest"
   },

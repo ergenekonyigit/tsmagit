@@ -75,7 +75,7 @@ A 1:1 port of magit's model, layer by layer:
 | `magit-section.el` | `src/ui/section.ts` — hierarchical sections, hidden state, value bindings |
 | `magit-mode.el` / buffers | `src/ui/bufferModel.ts` — named buffers, cursor, scroll, paint |
 | `magit-transient.el` | `src/transient/engine.ts` + `menus.ts` — popup menus & argument toggles |
-| `magit-status.el` | `src/buffers/statusView.ts` + `src/views/statusView.ts` |
+| `magit-status.el` | `src/buffers/statusView.ts` |
 | `magit-process.el` / `magit-git.el` | `src/git/runner.ts`, `src/commands/context.ts` |
 | `magit-apply.el` | `src/commands/apply.ts` (stage/unstage/discard via `git apply`) |
 | `magit-commit.el`, `magit-branch.el`, … | `src/commands/*.ts` |
