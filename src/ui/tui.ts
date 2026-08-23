@@ -239,8 +239,8 @@ export class TuiApp {
       case '?': this.transient.open('dispatch'); return;
       case 'g': await this.refresh(); this.statusMessage = 'Refreshed'; return;
       // navigation
-      case '<down>': case 'j': this.buffer.moveCursor(1); return;
-      case '<up>': case 'k': this.buffer.moveCursor(-1); return;
+      case '<down>': case 'j': case 'C-n': this.buffer.moveCursor(1); return;
+      case '<up>': case 'C-p': this.buffer.moveCursor(-1); return;
       case '<prior>': this.buffer.moveCursor(-(this.visibleRows() - 2)); return;
       case '<next>': case ' ': this.buffer.moveCursor(this.visibleRows() - 2); return;
       case '<home>': case 'p': this.buffer.cursor = 0; return;

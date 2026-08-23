@@ -51,7 +51,7 @@ describe('TuiApp headless', () => {
     const before = app.buffer.cursor;
     await app.handleKey('j');
     expect(app.buffer.cursor).toBe(before + 1);
-    await app.handleKey('k');
+    await app.handleKey('C-p');
     expect(app.buffer.cursor).toBe(before);
   });
 
