@@ -55,14 +55,23 @@ export class TerminalIO implements IO {
   armQuit(): void { this.quitPending = true; }
 
   async prompt(text: string): Promise<string> {
-    // restore cooked mode and use readline
-    this.rawMode(false);
-    const temp = readline.createInterface({ input: process.stdin, output: process.stderr, prompt: '' });
-    const answer: string = await new Promise(res => temp.question(`${text}: `, res));
-    temp.close();
-    if (process.stdin.isTTY) process.stdin.setRawMode(true);
-    this.render();
-    return answer.trim();
+    // raw-mode line editor: avoids readline/rawmode races with the TUI loop.
+    // Renders the prompt + current buffer in the status line; RET submits,
+    // C-u clears the line, DEL/BS erases a char, C-c/ESC aborts (empty).
+    let buf = '';
+    const drawPrompt = () => this.setStatus(`${text}: ${buf}_`);
+    drawPrompt();
+    while (true) {
+      const key = await this.readKey();
+      if (key === 'RET') break;
+      if (key === '\x03' || key === '\x07') { buf = ''; break; }
+      if (key === '\x15') { buf = ''; drawPrompt(); continue; } // C-u
+      if (key === '\x7f' || key === '\x08') { buf = buf.slice(0, -1); drawPrompt(); continue; }
+      if (key.length === 1 && key >= ' ') { buf += key; drawPrompt(); continue; }
+      // ignore other control sequences
+    }
+    this.clearStatus();
+    return buf.trim();
   }
 
   async confirm(text: string): Promise<boolean> {

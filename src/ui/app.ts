@@ -260,7 +260,14 @@ export class MagitApp {
       const cmd = menu.find(key);
       if (cmd) {
         this.statusMessage = '';
-        await this.runAndRefresh(cmd.run);
+        this.draw();
+        try {
+          await cmd.run();
+          this.lastGitError = undefined;
+        } catch (e) {
+          this.lastGitError = e instanceof GitError ? e.message : String(e);
+        }
+        await this.refreshQuiet();
         return;
       }
     }
@@ -565,6 +572,7 @@ export class MagitApp {
     const menu = new TransientMenu('Tag', [
       { key: 't', description: 'create', run: async () => {
           const name = await this.io.prompt('Tag name');
+          if (!name) { this.setStatus('Abort'); return; }
           const ref = await this.chooseRef('On ref', { showHEAD: true });
           await Misc.createTag(this.repoRoot, name, ref);
         } },
