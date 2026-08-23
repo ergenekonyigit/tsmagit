@@ -23,21 +23,26 @@ Counts below are hand-maintained and mechanically checkable per file:
 
 | Chapter            | File                                                        | implemented | partial | missing | n/a-emacs |
 |--------------------|-------------------------------------------------------------|-------------|---------|---------|-----------|
-| Interface Concepts | [interface-concepts.md](interface-concepts.md)              | 0           | 0       | 0       | 0         |
-| Inspecting         | [inspecting.md](inspecting.md)                              | 0           | 0       | 0       | 0         |
-| Manipulating       | [manipulating.md](manipulating.md)                          | 0           | 0       | 0       | 0         |
-| Transferring       | [transferring.md](transferring.md)                          | 0           | 0       | 0       | 0         |
-| Miscellaneous      | [miscellaneous.md](miscellaneous.md)                        | 0           | 0       | 0       | 0         |
-| Customizing        | [customizing.md](customizing.md)                            | 0           | 0       | 0       | 0         |
-| Plumbing           | [plumbing.md](plumbing.md)                                  | 0           | 0       | 0       | 0         |
-| **Total**          |                                                             | **0**       | **0**   | **0**   | **0**     |
+| Interface Concepts | [interface-concepts.md](interface-concepts.md)              | 0           | 17      | 7       | 5         |
+| Inspecting         | [inspecting.md](inspecting.md)                              | 1           | 15      | 12      | 1         |
+| Manipulating       | [manipulating.md](manipulating.md)                          | 0           | 17      | 1       | 1         |
+| Transferring       | [transferring.md](transferring.md)                          | 1           | 3       | 3       | 0         |
+| Miscellaneous      | [miscellaneous.md](miscellaneous.md)                        | 0           | 3       | 10      | 0         |
+| Customizing        | [customizing.md](customizing.md)                            | 1           | 2       | 0       | 1         |
+| Plumbing           | [plumbing.md](plumbing.md)                                  | 0           | 3       | 1       | 4         |
+| **Total**          |                                                             | **3**       | **60**  | **34**  | **12**    |
 
-Scope pending: Getting Started (thin matrix vs collapse into other chapters — undecided).
+Review: signed off 2026-08-23, protocol v1
 
 ## Out of scope
 
+- **Getting Started**: tutorial walkthrough; every normative step is already specified by a
+  chapter-matrix row (ruled by [ticket 20](../../.scratch/magit-parity/issues/20-grill-getting-started-treatment.md)).
 - **Introduction & Installation**: history and install docs; npm packaging exists.
 - **Debugging Tools**: magit's own debug machinery, irrelevant to a port.
 - **Ediff UI internals**: ediff flows are specified as `$EDITOR`-based terminal flows inside `inspecting.md`, not as ediff internals.
 
 Row schema and template: [TEMPLATE.md](TEMPLATE.md).
+How Emacs-coupled behaviors map to the terminal: [terminal-mappings.md](terminal-mappings.md)
+— matrix notes cite its `[MAP:*]` tags instead of restating rules.
+Review and sign-off flow: [REVIEW.md](REVIEW.md).

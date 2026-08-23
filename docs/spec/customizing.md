@@ -1,0 +1,16 @@
+# Customizing — parity matrix
+
+Manual source: magit.texi lines 10053–10487 (`@node Customizing` … before Plumbing).
+Variable defaults were verified against `_refs/magit/lisp/*.el` defcustom forms by
+`.scratch/magit-parity/issues/07-research-miscellaneous-inventory.md` → see
+`.scratch/magit-parity/issues/07-research-customizing-inventory.md` (file:line cited there).
+Status semantics for settings rows: does tsmagit honor/implement the behavior the default
+prescribes. The Essential Settings @section intro is a pure pointer represented by its
+three subsections. `[MAP:*]` tags cite [terminal-mappings.md](terminal-mappings.md).
+
+| Manual ref | Section | Commands · Keys | Behavior / dwim | Status | Notes |
+|------------|---------|-----------------|-----------------|--------|-------|
+| Customizing › Per-Repository Configuration | Per-Repository Configuration | — | ANY git variable takes effect without explicit magit support — and some break magit's parsing; `[include] path` class-of-repos layering is git-native; `status.showUntrackedFiles` example; override pattern = append `-c key=val`; `fetch.prune` honored but NOT reflected in transient arg display | implemented | Pass-through comes free from spawning real git (audit); port must keep parsers robust to arbitrary user gitconfig, mirroring magit's `-c` neutralization baseline; same transient-display caveat applies to tsmagit menus once args render. |
+| Customizing › Essential Settings › Safety | Safety | — | `magit-no-confirm` (`(set-and-push)` default): destructive actions gated per action symbol, `t` disables all; `magit-delete-by-moving-to-trash` (=t): deletions go to OS trash; `magit-wip-mode` (off) snapshots enable safe-with-wip relaxation; auto-revert buffer-list filter | partial | Confirm overlay only for discard/hard-reset today — symbol-keyed gate pending (audit); deletion deliberately unlink-default per [MAP:trash]; wip missing ([MAP:wip]); filter n/a-emacs; `safe-with-wip` omitted as vestigial (inventory ambiguity 2). |
+| Customizing › Essential Settings › Performance | Performance | M-x magit-toggle-verbose-refresh | Refresh fan-out knobs (`magit-refresh-status-buffer`=t refreshes status even when not displayed); baseline `magit-git-global-arguments` on every run (uncolored output, no diff prefixes, preloadIndex); git-executable resolution + platform notes; renderer defaults: trailing-WS marking ON, whitespace painting ON, refine-hunk OFF, hunk-body styling ON, revision related-refs ON; log `--color` NOT default; gc/preloadindex recommendations | partial | Refresh-after-action exists but fan-out semantics unverified; runner injects ad-hoc flags, not the documented baseline list (audit); renderer defaults unimplemented (missing in diffing matrix row); log renders uncolored ✓ matching default; verbose-refresh diagnostics absent; TRAMP/fork/antivirus notes n-a-emacs. |
+| Customizing › Essential Settings › Global Bindings | Global Bindings | `C-x g`, `C-c g`, `C-c M-g`/`C-c f` trees | `magit-define-global-key-bindings` ∈ {nil,default,recommended}: populate Emacs global keymap outside magit buffers | n/a-emacs | Global-keymap population excluded by charter; terminal entry is the CLI path argument plus in-app dispatch; file-dispatch tree mapped via [MAP:visit] in miscellaneous.md. |
