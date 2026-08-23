@@ -49,16 +49,87 @@ region-based selection over sibling sections remains a sections-model concern.
 ### `[MAP:process]` — Process & output surface
 
 A persistent per-repo process log view lives behind `$`: last 32 invocations
-(`magit-process-log-max` parity), output expandable per entry; `k` interrupts,
-second press kills. A footer bar carries the running/error indicator (mode-line
-analog): removed on success, persists in error style until next refresh, hint points
-at `$`; both hints suppressible. Post-run auto-refresh preserved; "Running git …"
-line streams while async ops run, and normal completion echoes a
-"<command> finished"-style line (magit's undocumented sentinel behavior,
-adopted). Network operations inherit stdio so git's own
-credential prompts work natively. Magit's sync-vs-async UX contract is adopted as
-**normative**: staging-like operations block until refresh (point-repositioning
-parity); network operations stream without blocking.
+(`magit-process-log-max` parity; overflow trims the oldest half, never removing
+sections of still-running processes). Each invocation is one collapsible section
+whose heading reads literally `run git <args>` while running; output streams
+inline as the section body. On completion the `run` marker is replaced by the
+right-aligned 3-char exit code, green when 0, red otherwise
+(` 0 git push origin`). Empty output collapses to the heading alone; success
+collapses output when the log view is not on screen; failures stay expanded;
+`TAB` toggles any entry and no `RET` binding exists. Entries carry no timestamp;
+if cwd differs from topdir the relative path prefixes the command; the full
+command line is always shown (magit's tooltip-dependent global-arguments
+ellipsis is n/a-terminal). There is no spinner/progress animation — magit has
+none either (documented non-feature).
+
+The footer bar carries the running indicator (mode-line analog): text
+` git <first subcommand>` with remaining arguments hidden, emphasized while
+running, removed immediately on success; on failure it turns red and persists
+until the next refresh. "Running git …" at start and "… finished" on normal
+completion are status-line messages (echo-area analogs), never log-buffer lines.
+Failures additionally emit a one-line status message `Git error: <summary>` plus
+a suppressible hint pointing at `$`; the summary is scanned from output
+(`^\*ERROR\*: Canceled by user$`, `^(error|fatal|git): (.*)$`,
+`^(Cannot rebase:.*)$`) and no separate error buffer opens. `k` is two-stage:
+the first press confirms `Kill process? ` then sends SIGINT; a second press
+SIGKILLs without asking; the entry then shows the signal/exit number in red with
+no extra "killed" marker text. Network operations inherit stdio so git's own
+credential prompts work natively; post-run auto-refresh preserved. Magit's
+sync-vs-async UX contract is adopted as **normative**: staging-like operations
+block until refresh (point-repositioning parity); network operations stream
+without blocking.
+
+### `[MAP:confirm]` — Confirmation & prompt wordings
+
+Destructive-action gating ports magit's framework verbatim. Prompt wordings are
+adopted exactly as in 4.7.0 lisp (inventory:
+`.scratch/magit-kickoff/research/prompt-wordings.md`) — trailing `? `,
+sentence spacing and capitalization included; face-driven emphasis (bold `Hard
+reset`) renders as a style token, never altered text. Upstream wording quirks
+are kept until amended here; deviations require a spec amendment, not silent
+cleanup.
+
+Shape contract: single-item asks use `<Prompt>? `; multi-item asks render the
+item list, a blank line, then the plural form `<Prompt> %d <noun>s? ` —
+declining aborts the whole batch; file operations wrap as `<Verb> "<file>"? ` /
+`<Verb> %d files? `; symbol-generated prompts capitalize and de-hyphenate the
+action symbol (`Abort merge? `, `Kill process? `, `Stage all changes? `);
+lettered gates keep the `[o]urs/[b]ase/[t]heirs` bracket style;
+selection-as-confirmation prompts (branch/tag/stash delete, resets) accept the
+preselected default as the yes.
+
+Gating: the action-symbol registry is ported as user config mirroring
+`magit-no-confirm` — default skip-set is exactly `(set-and-push)`; the
+slow-confirm list mirrors `magit-slow-confirm`, default `(drop-stashes)` ⇒
+typed `yes`/`no` instead of single-key y/n. Raw y/n guard clauses and lettered
+gates bypass suppression entirely (never suppressible). Two-tier UX holds
+everywhere: single-key y/n unless slow-confirm-listed.
+
+Examples: `Discard hunk? ` · `Discard %d hunks from %s? ` · `Delete branch`
+(selection) · `Drop stash` (typed yes/no) · `Keep side:
+[o]urs/[b]ase/[t]heirs`.
+
+### `[MAP:transient]` — Popup levels, predicates & merged pull/fetch
+
+Spec surface equals what a default user can see: every suffix visible at the
+default prefix level (4) plus every dynamic predicate gate that flips groups —
+merge/rebase/cherry-pick/am/bisect in-progress states, current-branch/
+current-remote presence, configure-scope gating, and the merged pull+fetch
+groups. Levels 5–7 "expert" suffixes and level-0 never-shown entries (~20 across
+all popups; enumerated per popup in
+`.scratch/magit-kickoff/research/transient-levels.md`) are omitted from v1
+pick-lists and documented as future extensions. `:incompatible` declarations —
+pull (`--ff-only` vs any `--rebase=*`), merge (`--ff-only` vs `--no-ff`),
+cherry-pick (`--ff` vs `-x`), log (`--merges` vs `--no-merges`), patch
+(`--subject-prefix=` vs `--rfc`) — become pick-list mutual exclusion.
+
+Pull/fetch ship split by default (upstream default: `f`=fetch, `F`=pull,
+`magit-pull-or-fetch` = nil). The opt-in merge flag reproduces the researched
+merged layout on one popup: fetch groups appended via predicate gates (`f` all
+remotes, `F` remotes-and-prune, `o` branch, `s` refspec, `m` modules
+sub-prefix), no key clashes, argument pools independent — pull args never leak
+into fetch actions. Not transients at all: apply-family commands act directly on
+the section at point (`a`/`v`/`k` in mode buffers).
 
 ### `[MAP:mouse]` — Mouse support
 
