@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { TransientEngine } from '../src/transient/engine';
-import { buildDispatch } from '../src/transient/menus';
+import { buildDispatch, TransientEnv } from '../src/transient/menus';
 
 interface FakeCtx {
   executed: Array<{ cmd: string; args: string[] }>;
@@ -8,7 +8,18 @@ interface FakeCtx {
   prompted: string[];
 }
 
-function makeEngine() {
+const baseEnv: TransientEnv = {
+  currentBranch: 'master',
+  currentRemote: 'origin',
+  mergeInProgress: false,
+  rebaseInProgress: false,
+  sequencerInProgress: false,
+  amInProgress: false,
+  bisectInProgress: false,
+  pullOrFetch: false,
+};
+
+function makeEngine(env: Partial<TransientEnv> = {}) {
   const fake: FakeCtx = { executed: [], inputQueue: ['answer'], prompted: [] };
   const commands: Record<string, (cmd: string, args: string[], input?: string) => void> = {
     'refresh': () => fake.executed.push({ cmd: 'refresh', args: [] }),
@@ -16,7 +27,7 @@ function makeEngine() {
     'branch-create': (_c, _a, input) => { fake.prompted.push('branch name'); fake.executed.push({ cmd: 'branch-create', args: [input ?? ''] }); },
     'commit-create': (_c, args) => fake.executed.push({ cmd: 'commit-create', args }),
   };
-  const engine = new TransientEngine(buildDispatch(), {
+  const engine = new TransientEngine(buildDispatch({ ...baseEnv, ...env }), {
     execute: (id, args, input) => commands[id]?.(id, args, input),
     readInput: async (prompt: string, _def?: string) => { fake.prompted.push(prompt); return fake.inputQueue.shift() ?? ''; },
     exit: () => {},

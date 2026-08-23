@@ -126,13 +126,13 @@ export class Screen {
   styleAt(row: number, col: number): Style {
     const st = this.back[row]?.[col]?.style ?? '';
     const m: Style = {};
-    const match = /\x1b\[(?:([0-9]+);)?([0-9]+)/.exec(st);
-    void match;
-    // parse back the compiled codes
-    const codes: string[] = [];
-    const re = /\x1b\[([0-9]+)m/g;
+    // parse back the compiled codes ("ESC [ 44;91;1 m" form)
+    const re = /\x1b\[([0-9;]*)m/g;
     let m2: RegExpExecArray | null;
-    while ((m2 = re.exec(st)) !== null) codes.push(m2[1]!);
+    const codes: string[] = [];
+    while ((m2 = re.exec(st)) !== null) {
+      codes.push(...m2[1]!.split(';').filter(Boolean));
+    }
     for (const code of codes) {
       const fgC = Object.entries(FG).find(([, v]) => v === code);
       const bgC = Object.entries(BG).find(([, v]) => v === code);

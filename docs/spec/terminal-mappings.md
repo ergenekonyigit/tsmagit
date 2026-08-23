@@ -73,8 +73,16 @@ a suppressible hint pointing at `$`; the summary is scanned from output
 `^(Cannot rebase:.*)$`) and no separate error buffer opens. `k` is two-stage:
 the first press confirms `Kill process? ` then sends SIGINT; a second press
 SIGKILLs without asking; the entry then shows the signal/exit number in red with
-no extra "killed" marker text. Network operations inherit stdio so git's own
-credential prompts work natively; post-run auto-refresh preserved. Magit's
+no extra "killed" marker text. Streaming runs capture stdout/stderr through
+pipes so output can flow into the log view, while stdin stays inherited;
+signal deaths report shell-style `128+N` (SIGINT 130, SIGKILL 137). Without a
+pty, git's interactive terminal credential prompt cannot render — a pty would
+break the zero-dependency constraint (magit's
+`magit-process-connection-type` defaults to t) — so credentials must resolve
+through git's non-interactive machinery (`credential.helper`,
+`GIT_ASKPASS`/`SSH_ASKPASS`, cached helpers). **Amendment (2026-08-23,
+M1):** the earlier "network operations inherit stdio" sentence is superseded by
+this pipe+helper transport; post-run auto-refresh preserved. Magit's
 sync-vs-async UX contract is adopted as **normative**: staging-like operations
 block until refresh (point-repositioning parity); network operations stream
 without blocking.

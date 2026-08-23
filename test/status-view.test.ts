@@ -29,11 +29,21 @@ describe('status buffer view', () => {
     expect(lines.join('\n')).toContain('new.ts');
   });
 
-  it('lists staged and unstaged sections', () => {
-    expect(lines.join('\n')).toContain('Staged changes:');
-    expect(lines.join('\n')).toContain('(no changes)');
+  it('lists unstaged sections; empty staged section is omitted (magit behavior)', () => {
+    expect(lines.join('\n')).not.toContain('Staged changes:');
     expect(lines.join('\n')).toContain('Unstaged changes:');
     expect(lines.join('\n')).toContain('modified      a.txt');
+  });
+
+  it('staging a file makes the staged section appear with hook name', async () => {
+    repo.git(['add', 'a.txt']);
+    const st = await internalMagitStatus(repo.root);
+    const root = buildStatusSections(st)[0]!;
+    const staged = root.children.find(s => s.type === 'staged');
+    expect(staged).toBeDefined();
+    expect(staged!.header).toBe('Staged changes:');
+    expect(staged!.hookName).toBe('magit-insert-staged-changes');
+    repo.git(['reset', '-q']);
   });
 
   it('shows recent commits', () => {

@@ -11,6 +11,7 @@ const CSI_KEYS: Record<string, string> = {
   A: '<up>', B: '<down>', C: '<right>', D: '<left>',
   H: '<home>', F: '<end>',
   1: '', 2: '<insert>', 3: '<delete>', 5: '<prior>', 6: '<next>',
+  Z: 'S-TAB',
 };
 
 export function parseKeySequence(data: string): KeyEvent[] {
@@ -62,7 +63,13 @@ export function parseKeySequence(data: string): KeyEvent[] {
         continue;
       }
       // ESC followed by something => M-<key>
-      events.push({ type: 'alt', key: nxt.toLowerCase() === nxt ? nxt : nxt.toLowerCase(), raw: data.slice(i, i + 2) });
+      if (nxt < ' ') {
+        // M-modified control keys: ESC TAB -> M-TAB, ESC RET -> M-RET
+        const named: Record<string, string> = { '\t': 'M-TAB', '\r': 'M-RET', '\n': 'M-RET', '\x7f': 'M-DEL' };
+        events.push({ type: 'key', key: named[nxt] ?? 'ESC', raw: data.slice(i, i + 2) });
+      } else {
+        events.push({ type: 'alt', key: nxt.toLowerCase() === nxt ? nxt : nxt.toLowerCase(), raw: data.slice(i, i + 2) });
+      }
       i += 2;
       continue;
     }
@@ -71,6 +78,7 @@ export function parseKeySequence(data: string): KeyEvent[] {
     if (c === '\t') { events.push({ type: 'key', key: 'TAB', raw: c }); i += 1; continue; }
     if (c === '\x7f' || c === '\b') { events.push({ type: 'key', key: 'DEL', raw: c }); i += 1; continue; }
     if (c === ' ') { events.push({ type: 'char', char: ' ', raw: c }); i += 1; continue; }
+    if (c === '\x00') { events.push({ type: 'key', key: 'C-SPC', raw: c }); i += 1; continue; }
     if (c < ' ') {
       // control char: C-a (0x01) .. 
       const key = String.fromCharCode(c.charCodeAt(0) + 96);

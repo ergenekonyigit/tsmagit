@@ -149,3 +149,57 @@ describe('E2E: tag operations', () => {
     void seq;
   });
 });
+
+describe('E2E: hunk-internal region', () => {
+  it('staging a marked region inside one hunk applies only those lines', async () => {
+    const root = makeRepo('lineregion');
+    fs.writeFileSync(path.join(root, 'big.txt'), Array.from({ length: 20 }, (_, i) => `line${i}`).join('\n') + '\n');
+    g(root, 'add .');
+    g(root, 'commit -q -m big');
+    // single-hunk edit: modify three adjacent lines
+    const lines = fs.readFileSync(path.join(root, 'big.txt'), 'utf8').split('\n');
+    lines[5] = 'EDIT5';
+    lines[6] = 'EDIT6';
+    lines[7] = 'EDIT7';
+    fs.writeFileSync(path.join(root, 'big.txt'), lines.join('\n'));
+
+    const app = new TuiApp(root);
+    await app.refresh();
+    const plusRows = app.buffer.rows.map((r, i) => ({ r, i })).filter(x => x.r.text.startsWith('+EDIT'));
+    expect(plusRows.length).toBe(3);
+    // select only EDIT5 and EDIT6 (+ context between them)
+    app.buffer.cursor = plusRows[0]!.i;
+    app.buffer.setMark();
+    app.buffer.cursor = plusRows[1]!.i;
+    await app.handleKey('s');
+
+    const staged = g(root, 'diff --cached');
+    expect(staged).toContain('+EDIT5');
+    expect(staged).toContain('+EDIT6');
+    expect(staged).not.toContain('+EDIT7');
+    // unstaged remainder still in the worktree diff
+    const unstaged = g(root, 'diff');
+    expect(unstaged).toContain('+EDIT7');
+    void root;
+  });
+
+  it('region over sibling file sections stages all of them', async () => {
+    const root = makeRepo('multifile');
+    fs.writeFileSync(path.join(root, 'a.txt'), 'x\n');
+    fs.writeFileSync(path.join(root, 'b.txt'), 'y\n');
+    const app = new TuiApp(root);
+    await app.refresh();
+    const ra = app.buffer.rows.findIndex(r => r.text.includes('a.txt'));
+    const rb = app.buffer.rows.findIndex(r => r.text.includes('b.txt') && r.sectionStart !== undefined && r.section.type === 'file');
+    expect(ra).toBeGreaterThanOrEqual(0);
+    app.buffer.cursor = ra;
+    app.buffer.setMark();
+    app.buffer.cursor = rb;
+    const sel = app.buffer.siblingSectionsInRegion();
+    expect('sections' in sel && sel.sections.length).toBeGreaterThanOrEqual(2);
+    await app.handleKey('s');
+    const staged = g(root, 'status --porcelain');
+    expect(staged).toContain('A  a.txt');
+    expect(staged).toContain('A  b.txt');
+  });
+});

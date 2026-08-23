@@ -1,4 +1,7 @@
-// Port of magit-status.el: build the status buffer sections from repository state.
+// Port of magit-status.el: the status buffer is assembled by running the
+// STATUS_SECTION_HOOKS list (port of magit-status-sections-hook) in order;
+// each hook inserts zero or one top-level section tagged with its name so
+// `H` can name the hook behind the section at point.
 import { Section } from '../ui/section';
 import {
   MagitRepository, MagitChange, ChangeStatus, Commit,
@@ -26,6 +29,7 @@ function hunkSection(file: MagitChange): Section | undefined {
   const s = new Section('hunk-group', '', { file: file.file });
   for (const h of file.hunks) {
     const hs = new Section('hunk', h.diff.split('\n')[0]!, { file: file.file, hunk: h });
+    hs.hookName = undefined;
     for (const line of h.diff.split('\n').slice(1)) {
       const style = line.startsWith('+') ? 'diff-add' : line.startsWith('-') ? 'diff-del' : undefined;
       hs.addLine(line, { style, value: { file: file.file, hunk: h, line } });
@@ -66,80 +70,157 @@ function commitListSection(title: string, type: string, commits: Commit[]): Sect
   return s;
 }
 
-/** Build the whole status view. Mirrors magit-status buffer layout order. */
+export interface StatusSectionHook {
+  /** magit-insert-* function name this hook ports. */
+  name: string;
+  insert: (repo: MagitRepository) => Section | undefined;
+}
+
+export const STATUS_SECTION_HOOKS: StatusSectionHook[] = [
+  {
+    name: 'magit-insert-status-headers',
+    insert: repo => {
+      const header = new Section('header', '');
+      header.addLine(headLine(repo));
+      if (repo.HEAD?.tag) header.addLine(`Tag:      ${repo.HEAD.tag.name}`);
+      if (repo.bisectState) header.addLine('Bisecting in progress' + (repo.bisectState.bad ? ` (bad: ${repo.bisectState.bad})` : ''));
+      return header;
+    },
+  },
+  {
+    name: 'magit-insert-merge-log',
+    insert: repo => {
+      if (!repo.mergingState) return undefined;
+      const s = commitListSection(
+        `Merging ${repo.mergingState.mergingBranches.join(', ')}, bringing in:`, 'merging', repo.mergingState.commits);
+      s.hookName = 'magit-insert-merge-log';
+      return s;
+    },
+  },
+  {
+    name: 'magit-insert-rebase-sequence',
+    insert: repo => {
+      if (!repo.rebasingState) return undefined;
+      const rs = repo.rebasingState;
+      const done = new Section('rebase-done', `Rebasing onto ${rs.onto} (${rs.done.length}/${rs.done.length + rs.todo.length}):`);
+      rs.done.forEach((c, i) => done.addLine(`${i + 1}. ${c.hash.slice(0, 7)} ${c.message}`, { value: c }));
+      const todo = new Section('rebase-todo', 'Todo:');
+      rs.todo.forEach((c, i) => todo.addLine(`${i + 1}. ${c.hash.slice(0, 7)} ${c.message}`, { value: c }));
+      done.children.push(todo);
+      todo.parent = done;
+      done.hookName = 'magit-insert-rebase-sequence';
+      return done;
+    },
+  },
+  {
+    name: 'magit-insert-sequencer-sequence',
+    insert: repo => {
+      if (repo.cherryPickingState) {
+        const s = commitListSection('Cherry-picking in progress:', 'sequencer', repo.cherryPickingState.commits);
+        s.hookName = 'magit-insert-sequencer-sequence';
+        return s;
+      }
+      if (repo.revertingState) {
+        const s = commitListSection('Reverting in progress:', 'sequencer', repo.revertingState.commits);
+        s.hookName = 'magit-insert-sequencer-sequence';
+        return s;
+      }
+      return undefined;
+    },
+  },
+  {
+    name: 'magit-insert-untracked-files',
+    insert: repo => {
+      if (repo.untrackedFiles.length === 0) return undefined;
+      const untracked = new Section('untracked', 'Untracked files:');
+      repo.untrackedFiles.forEach(c => untracked.addSection(new Section('file', changeLabel(c), { change: c, kind: 'untracked' })));
+      untracked.hookName = 'magit-insert-untracked-files';
+      return untracked;
+    },
+  },
+  {
+    name: 'magit-insert-unstaged-changes',
+    insert: repo => {
+      if (repo.workingTreeChanges.length === 0 && repo.mergeChanges.length === 0) return undefined;
+      if (repo.mergeChanges.length > 0) {
+        const s = new Section('unmerged', 'Unmerged into:');
+        repo.mergeChanges.forEach(c => s.addSection(fileSection(c, 'unmerged')));
+        s.hookName = 'magit-insert-unstaged-changes';
+        return s;
+      }
+      const unstaged = new Section('unstaged', 'Unstaged changes:');
+      repo.workingTreeChanges.forEach(c => unstaged.addSection(fileSection(c, 'unstaged')));
+      unstaged.hookName = 'magit-insert-unstaged-changes';
+      return unstaged;
+    },
+  },
+  {
+    name: 'magit-insert-staged-changes',
+    insert: repo => {
+      if (repo.indexChanges.length === 0) return undefined;
+      const staged = new Section('staged', 'Staged changes:');
+      repo.indexChanges.forEach(c => staged.addSection(fileSection(c, 'staged')));
+      staged.hookName = 'magit-insert-staged-changes';
+      return staged;
+    },
+  },
+  {
+    name: 'magit-insert-stashes',
+    insert: repo => {
+      const stashes = new Section('stashes', 'Stashes:');
+      stashes.hookName = 'magit-insert-stashes';
+      for (const st of repo.stashes) {
+        stashes.addLine(`stash@{${st.index}}  ${st.message}`, { value: st, action: 'stash-show-at-point' });
+      }
+      if (repo.stashes.length === 0) stashes.addLine("You don't have any stashes", { style: 'dim' });
+      return stashes;
+    },
+  },
+  {
+    name: 'magit-insert-unpushed-to-pushremote',
+    insert: repo => {
+      const pr = repo.HEAD?.pushRemote?.remote;
+      if (!pr || repo.unpushedCommits.length === 0) return undefined;
+      const s = commitListSection(`Unpushed to ${pr}:`, 'unpushed-pushremote', repo.unpushedCommits);
+      s.hookName = 'magit-insert-unpushed-to-pushremote';
+      return s;
+    },
+  },
+  {
+    name: 'magit-insert-unpushed-to-upstream-or-recent',
+    insert: repo => {
+      const upstreamName = repo.HEAD?.upstream ? `${repo.HEAD.upstream.remote}/${repo.HEAD.upstream.name}` : undefined;
+      if (upstreamName && repo.unpushedCommits.length > 0) {
+        const s = commitListSection(`Unpushed to ${upstreamName}:`, 'unpushed', repo.unpushedCommits);
+        s.hookName = 'magit-insert-unpushed-to-upstream-or-recent';
+        return s;
+      }
+      const log = new Section('recent', 'Recent commits:');
+      log.hookName = 'magit-insert-unpushed-to-upstream-or-recent';
+      for (const c of repo.log.slice(0, 10)) {
+        log.addLine(`${c.hash.slice(0, 7)} ${c.message}`, { value: c, action: 'show-commit' });
+      }
+      return log;
+    },
+  },
+  {
+    name: 'magit-insert-unpulled-from-upstream',
+    insert: repo => {
+      const upstreamName = repo.HEAD?.upstream ? `${repo.HEAD.upstream.remote}/${repo.HEAD.upstream.name}` : undefined;
+      if (!upstreamName || repo.unpulledCommits.length === 0) return undefined;
+      const s = commitListSection(`Unpulled from ${upstreamName}:`, 'unpulled', repo.unpulledCommits);
+      s.hookName = 'magit-insert-unpulled-from-upstream';
+      return s;
+    },
+  },
+];
+
+/** Build the whole status view by running the section hooks in order. */
 export function buildStatusSections(repo: MagitRepository): Section[] {
   const root = new Section('root');
-  // Header
-  const header = new Section('header', '');
-  header.addLine(headLine(repo));
-  if (repo.HEAD?.tag) header.addLine(`Tag:      ${repo.HEAD.tag.name}`);
-  if (repo.rebasingState) header.addLine(`Rebasing onto ${repo.rebasingState.onto} (${repo.rebasingState.done.length}/${repo.rebasingState.done.length + repo.rebasingState.todo.length})`);
-  if (repo.mergingState) header.addLine(`Merging ${repo.mergingState.mergingBranches.join(', ')}`);
-  if (repo.cherryPickingState) header.addLine('Cherry-picking in progress');
-  if (repo.revertingState) header.addLine('Reverting in progress');
-  if (repo.bisectState) header.addLine('Bisecting in progress' + (repo.bisectState.bad ? ` (bad: ${repo.bisectState.bad})` : ''));
-  root.addSection(header);
-
-  if (repo.mergeChanges.length > 0) {
-    const s = new Section('unmerged', 'Unmerged into:');
-    repo.mergeChanges.forEach(c => s.addSection(fileSection(c, 'unmerged')));
-    root.addSection(s);
+  for (const hook of STATUS_SECTION_HOOKS) {
+    const sec = hook.insert(repo);
+    if (sec) root.addSection(sec);
   }
-
-  const stashes = new Section('stashes', `Stashes:`);
-  for (const st of repo.stashes) {
-    stashes.addLine(`stash@{${st.index}}  ${st.message}`, { value: st, action: 'stash-show-at-point' });
-  }
-  if (repo.stashes.length === 0) stashes.addLine("You don't have any stashes", { style: 'dim' });
-  root.addSection(stashes);
-
-  if (repo.untrackedFiles.length > 0) {
-    const untracked = new Section('untracked', 'Untracked files:');
-    repo.untrackedFiles.forEach(c => untracked.addSection(new Section('file', changeLabel(c), { change: c, kind: 'untracked' })));
-    root.addSection(untracked);
-  }
-  if (repo.indexChanges.length > 0 || true) {
-    const staged = new Section('staged', 'Staged changes:');
-    repo.indexChanges.forEach(c => staged.addSection(fileSection(c, 'staged')));
-    if (repo.indexChanges.length === 0) staged.addLine('(no changes)', { style: 'dim' });
-    root.addSection(staged);
-  }
-  if (repo.workingTreeChanges.length > 0 || true) {
-    const unstaged = new Section('unstaged', 'Unstaged changes:');
-    repo.workingTreeChanges.forEach(c => unstaged.addSection(fileSection(c, 'unstaged')));
-    if (repo.workingTreeChanges.length === 0) unstaged.addLine('(no changes)', { style: 'dim' });
-    root.addSection(unstaged);
-  }
-
-  const pushRemoteName = repo.HEAD?.pushRemote?.remote;
-  const upstreamName = repo.HEAD?.upstream ? `${repo.HEAD.upstream.remote}/${repo.HEAD.upstream.name}` : undefined;
-
-  if (repo.unpulledCommits.length > 0 && upstreamName) {
-    root.addSection(commitListSection(`Unpulled from ${upstreamName}:`, 'unpulled', repo.unpulledCommits));
-  }
-  if (repo.unpushedCommits.length > 0 && upstreamName) {
-    root.addSection(commitListSection(`Unpushed to ${upstreamName}:`, 'unpushed', repo.unpushedCommits));
-  }
-  void pushRemoteName;
-
-  if (repo.rebasingState) {
-    const rs = repo.rebasingState;
-    const done = new Section('rebase-done', `Rebasing onto ${rs.onto} (done):`);
-    rs.done.forEach((c, i) => done.addLine(`${i + 1}. ${c.hash.slice(0, 7)} ${c.message}`, { value: c }));
-    const todo = new Section('rebase-todo', 'Todo:');
-    rs.todo.forEach((c, i) => todo.addLine(`${i + 1}. ${c.hash.slice(0, 7)} ${c.message}`, { value: c }));
-    root.addSection(done);
-    root.addSection(todo);
-  }
-  if (repo.mergingState) {
-    root.addSection(commitListSection(`Merging ${repo.mergingState.mergingBranches.join(', ')}, bringing in:`, 'merging', repo.mergingState.commits));
-  }
-
-  const log = new Section('recent', 'Recent commits:');
-  for (const c of repo.log.slice(0, 10)) {
-    log.addLine(`${c.hash.slice(0, 7)} ${c.message}`, { value: c, action: 'show-commit' });
-  }
-  root.addSection(log);
-
   return [root];
 }

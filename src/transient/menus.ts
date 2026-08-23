@@ -1,16 +1,35 @@
 // Complete transient menu map, 1:1 port of magit's dispatch + submenus
 // (extracted from magit lisp/*.el transient-define-prefix forms).
+// Levels follow .scratch/magit-kickoff/research/transient-levels.md: default
+// visibility is level <= 4; expert suffixes carry their declared 5–7 levels
+// and level-0 rows stay invisible ([MAP:transient] v1 omissions).
 import { Menu } from './engine';
 
-const m = (name: string, title: string, groups: Menu['groups']): Menu => ({ name, title, groups });
+export interface TransientEnv {
+  currentBranch?: string;
+  currentRemote?: string;
+  mergeInProgress: boolean;
+  rebaseInProgress: boolean;
+  sequencerInProgress: boolean;
+  amInProgress: boolean;
+  bisectInProgress: boolean;
+  /** magit-pull-or-fetch opt-in merged popup. */
+  pullOrFetch: boolean;
+}
 
-export function buildDispatch(): Record<string, Menu> {
+const m = (name: string, title: string, groups: Menu['groups'], extra?: Partial<Menu>): Menu =>
+  ({ name, title, groups, ...extra });
+
+export function buildDispatch(env: TransientEnv): Record<string, Menu> {
   const menus: Record<string, Menu> = {};
+  const ifBranch = env.currentBranch !== undefined;
+  const ifRemote = env.currentRemote !== undefined;
 
   // ---- top-level dispatch (? key) — mirrors magit-dispatch ----
   menus['dispatch'] = m('dispatch', 'Transient and dwim commands', [
     {
       columns: 2,
+      when: () => true,
       bindings: [
         { kind: 'submenu', key: 'A', description: 'Apply (cherry-pick)', menu: 'cherry-pick' },
         { kind: 'submenu', key: 'b', description: 'Branching', menu: 'branch' },
@@ -19,9 +38,10 @@ export function buildDispatch(): Record<string, Menu> {
         { kind: 'command', key: 'C', description: 'Clone', command: 'clone' },
         { kind: 'submenu', key: 'd', description: 'Diffing', menu: 'diff' },
         { kind: 'submenu', key: 'D', description: 'Diff (change)', menu: 'diff-refresh' },
-        { kind: 'submenu', key: 'f', description: 'Fetching', menu: 'fetch' },
-        { kind: 'submenu', key: 'F', description: 'Pulling', menu: 'pull' },
+        { kind: 'submenu', key: 'f', description: 'Fetching', menu: 'fetch', when: () => !env.pullOrFetch },
+        { kind: 'submenu', key: 'F', description: env.pullOrFetch ? 'Pull and fetch' : 'Pulling', menu: 'pull' },
         { kind: 'command', key: 'g', description: 'Refresh current buffer', command: 'refresh' },
+        { kind: 'command', key: 'G', description: 'Refresh all buffers', command: 'refresh-all' },
         { kind: 'submenu', key: 'i', description: 'Ignore', menu: 'ignore' },
         { kind: 'command', key: 'I', description: 'Init', command: 'init' },
         { kind: 'submenu', key: 'l', description: 'Logging', menu: 'log' },
@@ -65,63 +85,75 @@ export function buildDispatch(): Record<string, Menu> {
   menus['branch'] = m('branch', 'Head branches', [
     {
       columns: 1,
+      title: 'Variables',
+      when: () => ifBranch,
+      bindings: [
+        { kind: 'command', key: 'd', description: 'description', command: 'branch-edit-description' },
+        { kind: 'command', key: 'u', description: 'upstream (merge/remote)', command: 'branch-set-upstream' },
+        { kind: 'command', key: 'R', description: 'pull.rebase', command: 'branch-toggle-rebase', when: () => ifBranch },
+        { kind: 'command', key: 'P', description: 'remote.pushDefault', command: 'branch-set-pushdefault', when: () => ifBranch },
+        { kind: 'command', key: 'B', description: 'Update default branch', command: 'branch-update-default', when: () => env.currentRemote !== undefined },
+      ],
+    },
+    {
+      columns: 1,
+      title: 'Actions',
       bindings: [
         { kind: 'command', key: 'b', description: 'Checkout branch/revision', command: 'branch-checkout' },
-        { kind: 'command', key: 'c', description: 'Create new branch and checkout', command: 'branch-create-checkout' },
+        { kind: 'command', key: 'l', description: 'Checkout local branch', command: 'branch-checkout-local' },
+        { kind: 'command', key: 'c', description: 'Checkout new branch', command: 'branch-create-checkout' },
         { kind: 'command', key: 'n', description: 'Create new branch', command: 'branch-create' },
         { kind: 'command', key: 's', description: 'Create new spin-off branch', command: 'branch-spinoff' },
         { kind: 'command', key: 'S', description: 'Create new spin-out branch', command: 'branch-spinout' },
+        { kind: 'submenu', key: 'C', description: 'Configure', menu: 'branch-config-vars' },
         { kind: 'command', key: 'm', description: 'Rename branch', command: 'branch-rename' },
         { kind: 'command', key: 'x', description: 'Reset branch to revision', command: 'branch-reset' },
         { kind: 'command', key: 'k', description: 'Delete branch', command: 'branch-delete' },
-        { kind: 'submenu', key: 'C', description: 'Configure', menu: 'branch-config' },
-        { kind: 'command', key: 'u', description: 'Set upstream', command: 'branch-set-upstream' },
         { kind: 'command', key: 'U', description: 'Unset upstream', command: 'branch-unset-upstream' },
       ],
     },
   ]);
 
-  menus['branch-config'] = m('branch-config', 'Configure branch', [
-    {
-      columns: 1,
-      bindings: [
-        { kind: 'command', key: 'd', description: 'description', command: 'branch-edit-description' },
-        { kind: 'command', key: 'u', description: 'upstream', command: 'branch-set-upstream' },
-        { kind: 'command', key: 'U', description: 'unset upstream', command: 'branch-unset-upstream' },
-        { kind: 'command', key: 'r', description: 'rebase', command: 'branch-toggle-rebase' },
-        { kind: 'command', key: 'p', description: 'pushRemote', command: 'branch-set-pushremote' },
-      ],
-    },
-  ]);
-
   // ---- B: bisect — magit-bisect ----
+  const bisectRunning = () => env.bisectInProgress;
   menus['bisect'] = m('bisect', 'Bisecting', [
     {
       columns: 2,
+      when: () => !bisectRunning(),
       bindings: [
         { kind: 'command', key: 'b', description: 'Bad', command: 'bisect-bad' },
         { kind: 'command', key: 'g', description: 'Good', command: 'bisect-good' },
         { kind: 'command', key: 'k', description: 'Skip', command: 'bisect-skip' },
-        { kind: 'command', key: 'm', description: 'Mark', command: 'bisect-mark' },
+        { kind: 'command', key: 'm', description: 'Mark', command: 'bisect-mark', level: 6 },
         { kind: 'command', key: 'r', description: 'Reset', command: 'bisect-reset' },
-        { kind: 'command', key: 'B', description: 'Run script', command: 'bisect-run' },
-        { kind: 'command', key: 's', description: 'Start script', command: 'bisect-run-start' },
         { kind: 'command', key: 'S', description: 'Start', command: 'bisect-start' },
         { kind: 'command', key: 'l', description: 'Log', command: 'bisect-log' },
-        { kind: 'command', key: 'w', description: 'Apply log', command: 'bisect-replay' },
+      ],
+    },
+    {
+      columns: 2,
+      when: () => bisectRunning(),
+      bindings: [
+        { kind: 'command', key: 'b', description: 'Bad', command: 'bisect-bad' },
+        { kind: 'command', key: 'g', description: 'Good', command: 'bisect-good' },
+        { kind: 'command', key: 'k', description: 'Skip', command: 'bisect-skip' },
+        { kind: 'command', key: 'r', description: 'Reset', command: 'bisect-reset' },
+        { kind: 'command', key: 'l', description: 'Log', command: 'bisect-log' },
       ],
     },
   ]);
 
   // ---- c: commit — magit-commit ----
-  menus['commit'] = m('commit', 'Committing', [
+  menus['commit'] = m('commit', 'Head => index', [
     {
       columns: 2,
       bindings: [
         { kind: 'argument', key: '-a', description: 'Stage all modified and deleted', arg: '--all' },
         { kind: 'argument', key: '-e', description: 'Allow empty', arg: '--allow-empty' },
-        { kind: 'argument', key: '-r', description: 'No verify (bypass hooks)', arg: '--no-verify' },
-        { kind: 'argument', key: '--reset-author', description: 'Reset author', arg: '--reset-author' },
+        { kind: 'argument', key: '-v', description: 'Show diff of what is committed', arg: '--verbose' },
+        { kind: 'argument', key: '-n', description: 'No verify (bypass hooks)', arg: '--no-verify' },
+        { kind: 'argument', key: '-R', description: 'Claim authorship and reset author date', arg: '--reset-author' },
+        { kind: 'option', key: '-A', description: 'Author', arg: '--author=' },
         { kind: 'command', key: 'c', description: 'Commit', command: 'commit-create' },
         { kind: 'command', key: 'a', description: 'Amend', command: 'commit-amend', args: ['--amend'] },
         { kind: 'command', key: 'e', description: 'Extend', command: 'commit-extend', args: ['--no-edit', '--amend'] },
@@ -164,63 +196,144 @@ export function buildDispatch(): Record<string, Menu> {
         { kind: 'argument', key: '-C', description: 'Detect copies', arg: '-C' },
         { kind: 'argument', key: '-U0', description: 'Context 0', arg: '-U0' },
         { kind: 'argument', key: '-U5', description: 'Context 5', arg: '-U5' },
-        { kind: 'command', key: 'g', description: 'Refresh buffer', command: 'refresh' },
-        { kind: 'command', key: 's', description: 'Set and exit', command: 'refresh' },
-        { kind: 'command', key: 't', description: 'Toggle hunk refinement', command: 'toggle-refine-hunk' },
-        { kind: 'command', key: 'F', description: 'Toggle file filter', command: 'toggle-file-filter' },
-        { kind: 'command', key: 'r', description: 'Switch range type', command: 'switch-range-type' },
-        { kind: 'command', key: 'f', description: 'Flip revisions', command: 'flip-revs' },
+        { kind: 'command', key: 'g', description: 'Refresh buffer', command: 'refresh-buffer-args' },
+        { kind: 'command', key: 's', description: 'Set and exit', command: 'refresh-buffer-args' },
       ],
     },
   ]);
 
-  // ---- f: fetch — magit-fetch ----
+  // ---- f: fetch — magit-fetch (split default) ----
   menus['fetch'] = m('fetch', 'Fetch from remote(s)', [
     {
       columns: 2,
       bindings: [
+        { kind: 'argument', key: '-p', description: 'Prune stale remote-tracking branches', arg: '--prune' },
+        { kind: 'argument', key: '-t', description: 'Fetch all tags', arg: '--tags' },
+        { kind: 'argument', key: '-F', description: 'Force', arg: '--force' },
         { kind: 'command', key: 'p', description: 'from pushremote', command: 'fetch-pushremote' },
-        { kind: 'command', key: 'u', description: 'from upstream', command: 'fetch-upstream' },
+        { kind: 'command', key: 'u', description: 'from upstream', command: 'fetch-upstream', when: () => ifRemote },
         { kind: 'command', key: 'e', description: 'elsewhere', command: 'fetch-other' },
         { kind: 'command', key: 'a', description: 'all remotes', command: 'fetch-all' },
         { kind: 'command', key: 'o', description: 'another branch', command: 'fetch-branch' },
         { kind: 'command', key: 'r', description: 'explicit refspec', command: 'fetch-refspec' },
-        { kind: 'command', key: 'm', description: 'submodules', command: 'fetch-modules' },
+        { kind: 'submenu', key: 'm', description: 'submodules', menu: 'fetch-modules' },
       ],
     },
   ]);
 
-  // ---- F: pull — magit-pull ----
-  menus['pull'] = m('pull', 'Pull into', [
+  menus['fetch-modules'] = m('fetch-modules', 'Fetch submodules', [
     {
-      columns: 2,
+      columns: 1,
       bindings: [
-        { kind: 'command', key: 'p', description: 'from pushremote', command: 'pull-pushremote' },
-        { kind: 'command', key: 'u', description: 'from upstream', command: 'pull-upstream' },
-        { kind: 'command', key: 'e', description: 'elsewhere', command: 'pull-other' },
-        { kind: 'command', key: 'f', description: 'fetch remotes', command: 'fetch-all-no-prune' },
-        { kind: 'command', key: 'F', description: 'fetch remotes and prune', command: 'fetch-all-prune' },
-        { kind: 'command', key: 'o', description: 'another branch', command: 'fetch-branch' },
-        { kind: 'command', key: 's', description: 'explicit refspec', command: 'fetch-refspec' },
-        { kind: 'command', key: 'm', description: 'submodules', command: 'fetch-modules' },
+        { kind: 'argument', key: '-v', description: 'verbose', arg: '--verbose' },
+        { kind: 'command', key: 'g', description: 'fetch modules', command: 'fetch-modules-run' },
       ],
     },
   ]);
+
+  // ---- F: pull — magit-pull / merged magit-pull-or-fetch ----
+  const PULL_INCOMPATIBLE: Array<[string, string]> = [['--ff-only', '--rebase=*']];
+  const pullArgs: Menu['groups'][number] = {
+    title: env.pullOrFetch ? 'Pull arguments' : 'Arguments',
+    columns: 2,
+    bindings: [
+      { kind: 'argument', key: '-f', description: 'Fast-forward only', arg: '--ff-only' },
+      { kind: 'option', key: '-r', description: 'Rebase local commits', arg: '--rebase=' },
+      { kind: 'argument', key: '-F', description: 'Force', arg: '-f --force' },
+    ],
+  };
+  menus['pull'] = env.pullOrFetch
+    ? m('pull', 'Pull into ' + (env.currentBranch ?? '') + ' and fetch', [
+        pullArgs,
+        {
+          title: `Pull into ${env.currentBranch ?? '<branch>'} from`,
+          columns: 2,
+          when: () => ifBranch,
+          bindings: [
+            { kind: 'command', key: 'p', description: 'from push-remote', command: 'pull-pushremote' },
+            { kind: 'command', key: 'u', description: 'from upstream', command: 'pull-upstream' },
+            { kind: 'command', key: 'e', description: 'elsewhere', command: 'pull-other' },
+          ],
+        },
+        {
+          title: 'Fetch from',
+          columns: 2,
+          when: () => env.pullOrFetch,
+          bindings: [
+            { kind: 'command', key: 'f', description: 'remotes', command: 'fetch-all' },
+            { kind: 'command', key: 'F', description: 'remotes and prune', command: 'fetch-all-prune' },
+          ],
+        },
+        {
+          title: 'Fetch',
+          columns: 2,
+          when: () => env.pullOrFetch,
+          bindings: [
+            { kind: 'command', key: 'o', description: 'another branch', command: 'fetch-branch' },
+            { kind: 'command', key: 's', description: 'explicit refspec', command: 'fetch-refspec' },
+            { kind: 'submenu', key: 'm', description: 'submodules', menu: 'fetch-modules' },
+          ],
+        },
+        {
+          title: 'Configure',
+          columns: 2,
+          when: () => ifBranch,
+          bindings: [
+            { kind: 'command', key: 'r', description: `branch.${env.currentBranch ?? ''}.rebase`, command: 'branch-toggle-rebase' },
+            { kind: 'submenu', key: 'C', description: 'variables', menu: 'branch-config-vars' },
+          ],
+        },
+      ], { incompatible: PULL_INCOMPATIBLE })
+    : m('pull', 'Pull into ' + (env.currentBranch ?? '') + ' from', [
+        pullArgs,
+        {
+          title: `Pull into ${env.currentBranch ?? '<branch>'} from`,
+          columns: 2,
+          when: () => ifBranch,
+          bindings: [
+            { kind: 'command', key: 'p', description: 'from push-remote', command: 'pull-pushremote' },
+            { kind: 'command', key: 'u', description: 'from upstream', command: 'pull-upstream' },
+            { kind: 'command', key: 'e', description: 'elsewhere', command: 'pull-other' },
+          ],
+        },
+        {
+          title: 'Configure',
+          columns: 2,
+          when: () => ifBranch,
+          bindings: [
+            { kind: 'command', key: 'r', description: `branch.${env.currentBranch ?? ''}.rebase`, command: 'branch-toggle-rebase' },
+            { kind: 'submenu', key: 'C', description: 'variables', menu: 'branch-config-vars' },
+          ],
+        },
+      ], { incompatible: PULL_INCOMPATIBLE });
 
   // ---- P: push — magit-push ----
   menus['push'] = m('push', 'Push', [
     {
       columns: 2,
+      when: () => ifBranch,
       bindings: [
-        { kind: 'argument', key: '-f', description: 'Force', arg: '--force-with-lease' },
-        { kind: 'argument', key: '-d', description: 'Dry run', arg: '--dry-run' },
-        { kind: 'argument', key: '-u', description: 'Set upstream', arg: '--set-upstream' },
+        { kind: 'argument', key: '-f', description: 'Force with lease', arg: '--force-with-lease' },
+        { kind: 'argument', key: '-n', description: 'Dry run', arg: '--dry-run' },
+        { kind: 'argument', key: '-h', description: 'No verify', arg: '--no-verify' },
+        { kind: 'argument', key: '-u', description: 'Set upstream', arg: '--set-upstream', level: 5 },
+        { kind: 'argument', key: '-t', description: 'Follow tags', arg: '--follow-tags' },
         { kind: 'command', key: 'p', description: 'to pushremote', command: 'push-pushremote' },
         { kind: 'command', key: 'u', description: 'to upstream', command: 'push-upstream' },
         { kind: 'command', key: 'e', description: 'elsewhere', command: 'push-other' },
         { kind: 'command', key: 'o', description: 'another branch', command: 'push-other-branch' },
         { kind: 'command', key: 'r', description: 'explicit refspecs', command: 'push-refspecs' },
         { kind: 'command', key: 'm', description: 'matching branches', command: 'push-matching' },
+        { kind: 'command', key: 'T', description: 'a tag', command: 'push-tag' },
+        { kind: 'command', key: 't', description: 'all tags', command: 'push-tags' },
+      ],
+    },
+    {
+      columns: 1,
+      when: () => !ifBranch,
+      bindings: [
+        { kind: 'command', key: 'e', description: 'elsewhere', command: 'push-other' },
+        { kind: 'command', key: 'o', description: 'another branch', command: 'push-other-branch' },
         { kind: 'command', key: 'T', description: 'a tag', command: 'push-tag' },
         { kind: 'command', key: 't', description: 'all tags', command: 'push-tags' },
       ],
@@ -232,21 +345,21 @@ export function buildDispatch(): Record<string, Menu> {
     {
       columns: 2,
       bindings: [
+        { kind: 'argument', key: '-g', description: 'Graph', arg: '--graph' },
+        { kind: 'argument', key: '-M', description: 'Merges only', arg: '--merges' },
+        { kind: 'argument', key: '-N', description: 'No merges', arg: '--no-merges' },
         { kind: 'command', key: 'l', description: 'current branch', command: 'log-current' },
-        { kind: 'command', key: 'h', description: 'HEAD', command: 'log-head' },
+        { kind: 'command', key: 'h', description: 'HEAD', command: 'log-head', level: 0 },
         { kind: 'command', key: 'L', description: 'local branches', command: 'log-branches' },
         { kind: 'command', key: 'b', description: 'all branches', command: 'log-all-branches' },
         { kind: 'command', key: 'a', description: 'all references', command: 'log-all' },
-        { kind: 'command', key: 'R', description: 'reflog', command: 'reflog' },
+        { kind: 'command', key: 'R', description: 'reflog', command: 'reflog', level: 0 },
         { kind: 'command', key: 'H', description: 'reflog HEAD', command: 'reflog-head' },
         { kind: 'command', key: 's', description: 'shortlog', command: 'shortlog' },
         { kind: 'command', key: 'o', description: 'other', command: 'log-other' },
-        { kind: 'command', key: 'm', description: 'merged', command: 'log-merged' },
-        { kind: 'command', key: 'i', description: 'index wip', command: 'log-index-wip' },
-        { kind: 'command', key: 'w', description: 'worktree wip', command: 'log-worktree-wip' },
       ],
     },
-  ]);
+  ], { incompatible: [['--merges', '--no-merges']] });
 
   menus['log-refresh'] = m('log-refresh', 'Change log arguments', [
     {
@@ -257,40 +370,72 @@ export function buildDispatch(): Record<string, Menu> {
         { kind: 'argument', key: '-n500', description: 'Limit 500', arg: '-n500' },
         { kind: 'argument', key: '-g', description: 'graph', arg: '--graph' },
         { kind: 'argument', key: '-p', description: '+patch', arg: '-p' },
-        { kind: 'command', key: 'g', description: 'Refresh buffer', command: 'refresh' },
+        { kind: 'command', key: 'g', description: 'Refresh buffer', command: 'refresh-buffer-args' },
       ],
     },
-  ]);
+  ], { incompatible: [['--merges', '--no-merges']] });
 
   // ---- m: merge — magit-merge ----
+  const mergeIdle = () => !env.mergeInProgress;
+  const mergeActive = () => env.mergeInProgress;
   menus['merge'] = m('merge', 'Merging', [
     {
       columns: 2,
       bindings: [
+        { kind: 'argument', key: '-f', description: 'Fast-forward only', arg: '--ff-only' },
+        { kind: 'argument', key: '-n', description: 'No fast-forward', arg: '--no-ff' },
+        { kind: 'option', key: '-s', description: 'Strategy', arg: '--strategy=' },
+      ],
+    },
+    {
+      title: undefined,
+      columns: 2,
+      when: mergeIdle,
+      bindings: [
         { kind: 'command', key: 'm', description: 'Merge', command: 'merge-plain' },
         { kind: 'command', key: 'e', description: 'Merge and edit message', command: 'merge-editmsg' },
         { kind: 'command', key: 'n', description: "Merge but don't commit", command: 'merge-nocommit', args: ['--no-commit'] },
-        { kind: 'command', key: 's', description: 'Squash merge', command: 'merge-squash', args: ['--squash'] },
         { kind: 'command', key: 'a', description: 'Absorb (fast-forward)', command: 'merge-absorb', args: ['--ff-only'] },
         { kind: 'command', key: 'p', description: 'Preview merge', command: 'merge-preview' },
+        { kind: 'command', key: 's', description: 'Squash merge', command: 'merge-squash', args: ['--squash'] },
         { kind: 'command', key: 'd', description: 'Dissolve (ff only)', command: 'merge-dissolve', args: ['--ff-only'] },
-        { kind: 'command', key: 'm2', description: 'Commit merge', command: 'commit-create' },
-        { kind: 'command', key: 'a2', description: 'Abort merge', command: 'merge-abort' },
       ],
     },
-  ]);
+    {
+      title: 'In progress',
+      columns: 2,
+      when: mergeActive,
+      bindings: [
+        { kind: 'command', key: 'm', description: 'Commit merge', command: 'commit-create' },
+        { kind: 'command', key: 'a', description: 'Abort merge', command: 'merge-abort' },
+      ],
+    },
+  ], { incompatible: [['--ff-only', '--no-ff']] });
 
   // ---- M: remote — magit-remote ----
   menus['remote'] = m('remote', 'Remotes', [
     {
       columns: 1,
       bindings: [
+        { kind: 'argument', key: '-f', description: 'Fetch after add', arg: '-f' },
         { kind: 'command', key: 'a', description: 'Add', command: 'remote-add' },
         { kind: 'command', key: 'r', description: 'Rename', command: 'remote-rename' },
         { kind: 'command', key: 'k', description: 'Remove', command: 'remote-remove' },
-        { kind: 'command', key: 'u', description: 'Set url', command: 'remote-set-url' },
         { kind: 'command', key: 'C', description: 'Configure', command: 'remote-configure' },
         { kind: 'command', key: 'p', description: 'Prune stale branches', command: 'remote-prune' },
+      ],
+    },
+  ]);
+
+  menus['branch-config-vars'] = m('branch-config-vars', 'Configure branch variables', [
+    {
+      columns: 1,
+      bindings: [
+        { kind: 'command', key: 'd', description: 'description', command: 'branch-edit-description' },
+        { kind: 'command', key: 'u', description: 'upstream', command: 'branch-set-upstream' },
+        { kind: 'command', key: 'U', description: 'unset upstream', command: 'branch-unset-upstream' },
+        { kind: 'command', key: 'r', description: 'rebase', command: 'branch-toggle-rebase' },
+        { kind: 'command', key: 'p', description: 'pushRemote', command: 'branch-set-pushremote' },
       ],
     },
   ]);
@@ -300,14 +445,17 @@ export function buildDispatch(): Record<string, Menu> {
     {
       columns: 2,
       bindings: [
+        { kind: 'argument', key: '-u', description: 'Also save untracked', arg: '--include-untracked' },
+        { kind: 'argument', key: '-a', description: 'Also save untracked and ignored files', arg: '--all' },
         { kind: 'command', key: 'z', description: 'both', command: 'stash-both' },
         { kind: 'command', key: 'i', description: 'index', command: 'stash-index', args: ['--keep-index'] },
         { kind: 'command', key: 'w', description: 'worktree', command: 'stash-worktree' },
-        { kind: 'command', key: 'x', description: 'keeping index', command: 'stash-keep-index' },
-        { kind: 'command', key: 'P', description: 'push', command: 'stash-push' },
+        { kind: 'command', key: 'x', description: 'keeping index', command: 'stash-keep-index', args: ['--keep-index'] },
+        { kind: 'command', key: 'P', description: 'push', command: 'stash-push', level: 5 },
         { kind: 'command', key: 'Z', description: 'snapshot both', command: 'snapshot-both' },
         { kind: 'command', key: 'I', description: 'snapshot index', command: 'snapshot-index' },
         { kind: 'command', key: 'W', description: 'snapshot worktree', command: 'snapshot-worktree' },
+        { kind: 'command', key: 'r', description: 'wip commit', command: 'snapshot-wip' },
         { kind: 'command', key: 'a', description: 'Apply', command: 'stash-apply' },
         { kind: 'command', key: 'p', description: 'Pop', command: 'stash-pop' },
         { kind: 'command', key: 'k', description: 'Drop', command: 'stash-drop' },
@@ -321,9 +469,11 @@ export function buildDispatch(): Record<string, Menu> {
   ]);
 
   // ---- r: rebase — magit-rebase ----
+  const rebaseActive = () => env.rebaseInProgress;
   menus['rebase'] = m('rebase', 'Rebasing onto', [
     {
       columns: 2,
+      when: () => !rebaseActive(),
       bindings: [
         { kind: 'command', key: 'p', description: 'pushremote', command: 'rebase-pushremote' },
         { kind: 'command', key: 'u', description: 'upstream', command: 'rebase-upstream' },
@@ -333,6 +483,13 @@ export function buildDispatch(): Record<string, Menu> {
         { kind: 'command', key: 'f', description: 'to autosquash', command: 'rebase-autosquash' },
         { kind: 'command', key: 'w', description: 'to reword a commit', command: 'rebase-reword' },
         { kind: 'command', key: 'k', description: 'to remove a commit', command: 'rebase-remove' },
+      ],
+    },
+    {
+      title: 'In progress',
+      columns: 2,
+      when: rebaseActive,
+      bindings: [
         { kind: 'command', key: 'r', description: 'Continue', command: 'rebase-continue' },
         { kind: 'command', key: 's', description: 'Skip', command: 'rebase-skip' },
         { kind: 'command', key: 'e', description: 'Edit', command: 'rebase-edit-todo' },
@@ -367,12 +524,21 @@ export function buildDispatch(): Record<string, Menu> {
   ]);
 
   // ---- V: revert — magit-revert ----
+  const seqActive = () => env.sequencerInProgress || env.amInProgress;
   menus['revert'] = m('revert', 'Reverting', [
     {
       columns: 1,
+      when: () => !seqActive(),
       bindings: [
         { kind: 'command', key: 'V', description: 'Revert commit(s) and commit', command: 'revert-commit' },
         { kind: 'command', key: 'v', description: "Revert changes but don't commit", command: 'revert-nocommit', args: ['--no-commit'] },
+      ],
+    },
+    {
+      title: 'In progress',
+      columns: 1,
+      when: seqActive,
+      bindings: [
         { kind: 'command', key: 'r', description: 'Continue', command: 'sequencer-continue' },
         { kind: 'command', key: 's', description: 'Skip', command: 'sequencer-skip' },
         { kind: 'command', key: 'a', description: 'Abort', command: 'sequencer-abort' },
@@ -384,7 +550,10 @@ export function buildDispatch(): Record<string, Menu> {
   menus['cherry-pick'] = m('cherry-pick', 'Cherry applying', [
     {
       columns: 1,
+      when: () => !seqActive(),
       bindings: [
+        { kind: 'argument', key: '-x', description: 'Reference commit in message', arg: '-x' },
+        { kind: 'argument', key: '-F', description: 'Fast-forward', arg: '--ff' },
         { kind: 'command', key: 'A', description: 'Pick (copy commits)', command: 'cherry-copy' },
         { kind: 'command', key: 'a', description: 'Apply changes', command: 'cherry-apply' },
         { kind: 'command', key: 'h', description: 'Harvest commits', command: 'cherry-harvest' },
@@ -392,12 +561,19 @@ export function buildDispatch(): Record<string, Menu> {
         { kind: 'command', key: 'd', description: 'Donate commits', command: 'cherry-donate' },
         { kind: 'command', key: 'n', description: 'Spinout commits', command: 'cherry-spinout' },
         { kind: 'command', key: 's', description: 'Spinoff commits', command: 'cherry-spinoff' },
-        { kind: 'command', key: 'r', description: 'Continue sequence', command: 'sequencer-continue' },
-        { kind: 'command', key: 's2', description: 'Skip commit', command: 'sequencer-skip' },
+      ],
+    },
+    {
+      title: 'In progress',
+      columns: 1,
+      when: seqActive,
+      bindings: [
+        { kind: 'command', key: 'A', description: 'Continue sequence', command: 'sequencer-continue' },
+        { kind: 'command', key: 's', description: 'Skip commit', command: 'sequencer-skip' },
         { kind: 'command', key: 'a', description: 'Abort sequence', command: 'sequencer-abort' },
       ],
     },
-  ]);
+  ], { incompatible: [['--ff', '-x']] });
 
   // ---- X: reset — magit-reset ----
   menus['reset'] = m('reset', 'Resetting HEAD and index', [
@@ -448,7 +624,7 @@ export function buildDispatch(): Record<string, Menu> {
     {
       columns: 2,
       bindings: [
-        { kind: 'command', key: 't', description: 'Shared at top level (.git/info/exclude)', command: 'gitignore-topdir' },
+        { kind: 'command', key: 't', description: 'Shared at top level (.gitignore in cwd subdir)', command: 'gitignore-topdir' },
         { kind: 'command', key: 's', description: 'In sub directory (.gitignore in cwd subdir)', command: 'gitignore-subdir' },
         { kind: 'command', key: 'p', description: 'Privately for repo (.git/info/exclude)', command: 'gitignore-gitdir' },
         { kind: 'command', key: 'g', description: 'Globally (~/.config/git/ignore)', command: 'gitignore-system' },
@@ -460,10 +636,17 @@ export function buildDispatch(): Record<string, Menu> {
   menus['am'] = m('am', 'Apply patches', [
     {
       columns: 1,
+      when: () => !env.amInProgress,
       bindings: [
         { kind: 'command', key: 'w', description: 'Apply patches (mbox)', command: 'am-apply-patches' },
         { kind: 'command', key: 'm', description: 'Apply maildir', command: 'am-apply-maildir' },
-        { kind: 'command', key: 'a', description: 'Apply plain patch', command: 'patch-apply' },
+      ],
+    },
+    {
+      title: 'In progress',
+      columns: 1,
+      when: () => env.amInProgress,
+      bindings: [
         { kind: 'command', key: 'r', description: 'Continue', command: 'am-continue' },
         { kind: 'command', key: 's', description: 'Skip', command: 'am-skip' },
         { kind: 'command', key: 'a', description: 'Abort', command: 'am-abort' },
@@ -475,13 +658,15 @@ export function buildDispatch(): Record<string, Menu> {
     {
       columns: 1,
       bindings: [
+        { kind: 'argument', key: '-r', description: 'Rfc subject prefix', arg: '--rfc' },
+        { kind: 'option', key: '-s', description: 'Subject prefix', arg: '--subject-prefix=' },
         { kind: 'command', key: 'c', description: 'Create patches', command: 'patch-create' },
         { kind: 'command', key: 's', description: 'Save diff as patch', command: 'patch-save' },
         { kind: 'command', key: 'a', description: 'Apply plain patch', command: 'patch-apply' },
         { kind: 'command', key: 'r', description: 'Request pull', command: 'request-pull' },
       ],
     },
-  ]);
+  ], { incompatible: [['--subject-prefix=*', '--rfc']] });
 
   // ---- o/O: submodule/subtree ----
   menus['submodule'] = m('submodule', 'Submodules', [
@@ -540,6 +725,13 @@ export function buildDispatch(): Record<string, Menu> {
         { kind: 'command', key: 'p', description: 'git subcommand in working directory', command: 'git-command-cwd' },
         { kind: 'command', key: 's', description: 'shell command in repository root', command: 'shell-command-topdir' },
         { kind: 'command', key: 'S', description: 'shell command in working directory', command: 'shell-command-cwd' },
+        { kind: 'command', key: 'k', description: 'gitk', command: 'spawn-gitk' },
+        { kind: 'command', key: 'a', description: 'git gui', command: 'spawn-git-gui' },
+        { kind: 'command', key: 'b', description: 'gitk --all', command: 'spawn-gitk-all' },
+        { kind: 'command', key: 'g', description: 'git gui blame', command: 'spawn-git-gui-blame' },
+        { kind: 'command', key: 'm', description: 'git mergetool', command: 'spawn-mergetool' },
+        { kind: 'command', key: 'V', description: 'version info', command: 'version' },
+        { kind: 'command', key: 'd', description: 'Toggle Git debug (stderr of failed value runs)', command: 'toggle-git-debug' },
       ],
     },
   ]);

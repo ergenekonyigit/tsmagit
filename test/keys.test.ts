@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseKeySequence } from '../src/util/keys';
+import { parseKeySequence, keyId } from '../src/util/keys';
 
 describe('parseKeySequence', () => {
   it('maps plain printable chars', () => {
@@ -52,5 +52,23 @@ describe('keyId normalization', () => {
     expect(keyId({ type: 'ctrl', key: 'x', raw: '' })).toBe('C-x');
     expect(keyId({ type: 'key', key: 'RET', raw: '' })).toBe('RET');
     expect(keyId({ type: 'alt', key: 'x', raw: '' })).toBe('M-x');
+  });
+});
+
+describe('terminal mapping keys', () => {
+  it('parses C-SPC (NUL) for set-mark', () => {
+    expect(parseKeySequence('\x00').map(keyId)).toEqual(['C-SPC']);
+  });
+
+  it('parses backtab CSI Z as S-TAB', () => {
+    expect(parseKeySequence('\x1b[Z').map(keyId)).toEqual(['S-TAB']);
+  });
+
+  it('parses ESC TAB as M-TAB', () => {
+    expect(parseKeySequence('\x1b\t').map(keyId)).toEqual(['M-TAB']);
+  });
+
+  it('parses M-1 style alt digits for level commands', () => {
+    expect(parseKeySequence('\x1b4').map(keyId)).toEqual(['M-4']);
   });
 });
