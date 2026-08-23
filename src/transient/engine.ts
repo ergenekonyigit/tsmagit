@@ -36,6 +36,7 @@ export class TransientEngine {
   private argsSet = new Map<string, boolean>();
   active = false;
   statusMessage = '';
+  private pendingArg = '';
 
   constructor(
     private menus: Record<string, Menu>,
@@ -69,6 +70,26 @@ export class TransientEngine {
   async handleKey(id: string): Promise<void> {
     if (!this.active) return;
     const menu = this.current!;
+    // argument keys are multi-char ("-a"); support pending-prefix matching:
+    // a lone '-' waits for the next char to form '-X'.
+    if (this.pendingArg) {
+      const combo = this.pendingArg + id;
+      this.pendingArg = '';
+      for (const g of menu.groups) {
+        for (const b of g.bindings) {
+          if (b.kind === 'argument' && b.key === combo) {
+            await this.handleKey(combo);
+            return;
+          }
+        }
+      }
+      this.statusMessage = `no argument ${combo}`;
+      return;
+    }
+    if (id === '-' && menu.groups.some(g => g.bindings.some(b => b.kind === 'argument' && b.key.startsWith('--') === false && b.key.length === 2))) {
+      this.pendingArg = '-';
+      return;
+    }
     for (const g of menu.groups) {
       for (const b of g.bindings) {
         if (b.key !== id) continue;

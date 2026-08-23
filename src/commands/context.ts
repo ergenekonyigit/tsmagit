@@ -65,5 +65,12 @@ export class GitContext {
     return r.code === 0 ? r.stdout.trim() : undefined;
   }
 
+  /** Run git and throw on non-zero exit (for run()-wrapped UI actions). */
+  runChecked(args: string[], input?: string): RunResult {
+    const r = this.run(args, input);
+    if (r.code !== 0) throw new Error(r.stderr.trim().split('\n')[0] || `git ${args[0]} failed (${r.code})`);
+    return r;
+  }
+
   toplevel(): string { return this.repoRoot; }
 }

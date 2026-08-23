@@ -72,6 +72,7 @@ export class TuiApp {
   private pumpStdin(): void {
     if (this.stdinAttached) return;
     this.stdinAttached = true;
+    process.stdin.resume(); // readline.close() pauses stdin; undo that
     process.stdin.on('data', chunk => {
       const events = parseKeySequence(chunk.toString());
       for (const ev of events) {
@@ -203,12 +204,34 @@ export class TuiApp {
 
   setStatus(msg: string): void { this.statusMessage = msg; this.draw(); }
 
+  /** Draw whichever surface is current (status buffer or text viewer). */
+  drawCurrent(): void {
+    if (this.mode === 'text' && this.textViewer) this.drawTextViewer();
+    else this.draw();
+  }
+
   // ---------- key handling ----------
+  private busy = false;
+  private queuedKey: string | undefined;
   async handleKey(id: string): Promise<void> {
     // overlays first
     if (this.overlay?.kind === 'prompt') { this.handlePromptKey(id); return; }
     if (this.overlay?.kind === 'confirm') { await this.handleConfirmKey(id); return; }
-    if (this.transient.active) { await this.transient.handleKey(id); return; }
+    if (this.transient.active) {
+      // Commands inside a transient may open a prompt overlay and await further keys;
+      // the main loop must keep running to route them. Queue (don't drop) while busy.
+      if (this.busy) { this.queuedKey = id; return; }
+      this.busy = true;
+      void this.transient.handleKey(id)
+        .finally(() => {
+          this.busy = false;
+          this.drawCurrent();
+          const q = this.queuedKey;
+          this.queuedKey = undefined;
+          if (q) void this.handleKey(q);
+        });
+      return;
+    }
     if (this.overlay?.kind === 'menu' && this.overlay.lines) { /* pick menus handled inline */ }
 
     switch (id) {
@@ -338,12 +361,12 @@ export class TuiApp {
       case 'commit-create': {
         const msg = await this.prompt('Commit message');
         if (!msg) { this.statusMessage = 'Aborted'; return; }
-        await this.run(() => ctx.run(['commit', ...argStr, '-m', msg]), 'Committed');
+        await this.run(() => ctx.runChecked(['commit', ...argStr, '-m', msg]), 'Committed');
         return;
       }
       case 'commit-amend': {
         const msg = await this.prompt('Amended message');
-        await this.run(async () => { await ctx.run(['commit', '--amend', ...(msg ? ['-m', msg] : [])]); }, 'Amended');
+        await this.run(async () => { ctx.runChecked(['commit', '--amend', ...(msg ? ['-m', msg] : [])]); }, 'Amended');
         return;
       }
       case 'commit-extend': await this.run(() => extendCommit(ctx.repoRoot), 'Extended'); return;
@@ -1133,5 +1156,17 @@ export async function launchTui(repoPath?: string): Promise<void> {
   }
   const app = new TuiApp(dir);
   await app.refresh();
-  await app.loop();
+  if (process.stdout.isTTY) {
+    process.stdout.write(ALT_SCREEN + HIDE_CURSOR);
+    if (process.stdin.isTTY) process.stdin.setRawMode(true);
+  }
+  process.stdout.on('resize', () => app.resize());
+  try {
+    await app.loop();
+  } finally {
+    if (process.stdout.isTTY) {
+      process.stdout.write(SHOW_CURSOR + NORMAL_SCREEN + '\x1b[0m');
+      if (process.stdin.isTTY) process.stdin.setRawMode(false);
+    }
+  }
 }
