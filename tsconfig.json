@@ -3,6 +3,7 @@
     "target": "ES2022",
     "module": "commonjs",
     "downlevelIteration": true,
+    "useDefineForClassFields": true,
     "outDir": "dist",
     "rootDir": "src",
     "strict": true,
