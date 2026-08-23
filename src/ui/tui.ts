@@ -767,20 +767,25 @@ export class TuiApp {
       case 'worktree-checkout': case 'worktree-branch': {
         const dir = await this.prompt('Worktree directory');
         const b = dir ? await this.pickRef('Branch', true) : '';
-        if (dir && b) await this.run(() => ctx.run(['worktree', 'add', dir, b]));
+        if (dir && b) {
+          // If the ref is a local branch not checked out anywhere, link it; otherwise -b
+          const isBranch = this.repo.branches.some(br => br.name === b);
+          const args = isBranch ? ['worktree', 'add', dir, b] : ['worktree', 'add', '-b', b, dir];
+          await this.run(() => ctx.runChecked(args), `Worktree at ${dir}`);
+        }
         return;
       }
       case 'worktree-move': {
         const list = ctx.run(['worktree', '--porcelain', 'list']).stdout.split('\n').filter(l => l.startsWith('worktree')).map(l => l.slice(9));
         const wt = await this.pickFrom(list, 'Move which worktree');
         const dest = wt ? await this.prompt('New location') : '';
-        if (wt && dest) await this.run(() => ctx.run(['worktree', 'move', wt, dest]));
+        if (wt && dest) await this.run(() => ctx.runChecked(['worktree', 'move', wt, dest]));
         return;
       }
       case 'worktree-delete': {
         const list = ctx.run(['worktree', '--porcelain', 'list']).stdout.split('\n').filter(l => l.startsWith('worktree')).map(l => l.slice(9));
         const wt = await this.pickFrom(list, 'Delete which worktree');
-        if (wt) await this.run(() => ctx.run(['worktree', 'remove', wt]));
+        if (wt) await this.run(() => ctx.runChecked(['worktree', 'remove', wt]));
         return;
       }
       case 'worktree-status': return this.showTextBuffer('Worktrees', ctx.run(['worktree', 'list']).stdout);
