@@ -1,0 +1,30 @@
+// Face definitions: semantic names -> Style (port of magit faces).
+import { Style } from '../ui/screen';
+
+export const FACES: Record<string, Style> = {
+  'header': { attrs: ['bold'], fg: 'bright-white' },
+  'section-heading': { attrs: ['bold'], fg: 'cyan' },
+  'branch': { fg: 'bright-green', attrs: ['bold'] },
+  'hash': { fg: 'yellow' },
+  'diff-add': { fg: 'green' },
+  'diff-del': { fg: 'red' },
+  'diff-hunk': { fg: 'cyan' },
+  'dim': { fg: 'bright-black' },
+  'error': { fg: 'bright-red', attrs: ['bold'] },
+  'success': { fg: 'green', attrs: ['bold'] },
+  'menu-key': { fg: 'bright-cyan', attrs: ['bold'] },
+  'cursor': { attrs: ['inverse'] },
+  'status': { fg: 'bright-black' },
+};
+
+export function face(name?: string): string | undefined {
+  return name;
+}
+
+/** Resolve face name list to a Style. First match wins per attribute. */
+export function resolveFace(...names: (string | undefined)[]): Style {
+  for (const n of names) {
+    if (n && FACES[n]) return FACES[n]!;
+  }
+  return {};
+}
