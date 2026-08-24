@@ -203,3 +203,89 @@ describe('E2E: hunk-internal region', () => {
     expect(staged).toContain('A  b.txt');
   });
 });
+
+describe('E2E: M1 review fixes', () => {
+  it('discard on hunk-internal region removes only the marked lines', async () => {
+    const root = makeRepo('regiondiscard');
+    fs.writeFileSync(path.join(root, 'big.txt'), Array.from({ length: 12 }, (_, i) => `line${i}`).join('\n') + '\n');
+    g(root, 'add .');
+    g(root, 'commit -q -m big');
+    const lines = fs.readFileSync(path.join(root, 'big.txt'), 'utf8').split('\n');
+    lines[5] = 'EDIT5'; lines[6] = 'EDIT6'; lines[7] = 'EDIT7';
+    fs.writeFileSync(path.join(root, 'big.txt'), lines.join('\n'));
+
+    const app = new TuiApp(root);
+    await app.refresh();
+    const plusRows = app.buffer.rows.map((r, i) => ({ r, i })).filter(x => x.r.text.startsWith('+EDIT'));
+    expect(plusRows.length).toBe(3);
+    app.buffer.cursor = plusRows[0]!.i;
+    app.buffer.setMark();
+    app.buffer.cursor = plusRows[1]!.i;
+    (app as unknown as { confirm: () => Promise<boolean> }).confirm = async () => true;
+    await app.handleKey('k');
+
+    // marked EDIT5/EDIT6 discarded (removed as additions); unmarked EDIT7 kept
+    const content = fs.readFileSync(path.join(root, 'big.txt'), 'utf8');
+    expect(content).not.toContain('EDIT5');
+    expect(content).not.toContain('EDIT6');
+    expect(content).toContain('EDIT7');
+    const unstaged = g(root, 'diff');
+    expect(unstaged).not.toContain('+EDIT5');
+    expect(unstaged).not.toContain('+EDIT6');
+    expect(unstaged).toContain('+EDIT7');
+  });
+
+  it('! S runs shell command in launch cwd and shows relative prefix', async () => {
+    const root = makeRepo('cwdshell');
+    fs.mkdirSync(path.join(root, 'sub'));
+    const app = new TuiApp(root, path.join(root, 'sub'));
+    await app.refresh();
+    (app as unknown as { prompt: () => Promise<string> }).prompt = async () => 'pwd';
+    await app.execCommand('shell-command-cwd', []);
+    const entry = app.processLog.entries[app.processLog.entries.length - 1]!;
+    expect(entry.cwdRel).toBe('sub');
+    expect(entry.exitCode).toBe(0);
+    expect(entry.output.join('\n')).toContain(path.join(root, 'sub'));
+  });
+
+  it('git debug toggle logs stderr-only entries for failed value runs only', async () => {
+    const root = makeRepo('debugtoggle');
+    const app = new TuiApp(root);
+    await app.refresh();
+    await app.execCommand('toggle-git-debug', []);
+
+    // failed value run (normally silent) lands stderr-only
+    const before = app.processLog.entries.length;
+    app.ctx.run(['log', 'nonexistent-branch']);
+    expect(app.processLog.entries.length).toBe(before + 1);
+    const e = app.processLog.entries[app.processLog.entries.length - 1]!;
+    expect(e.stderrOnly).toBe(true);
+    expect(e.exitCode).not.toBe(0);
+    expect(e.output.join('\n')).toContain('unknown revision');
+
+    // successful value run stays silent
+    app.ctx.run(['log', '--oneline', '-1']);
+    expect(app.processLog.entries.length).toBe(before + 1);
+
+    // failed side-effect run keeps full output, not stderr-only
+    app.ctx.run(['tag', '-x']);
+    const e2 = app.processLog.entries[app.processLog.entries.length - 1]!;
+    expect(e2.stderrOnly).toBeFalsy();
+    expect(e2.exitCode).not.toBe(0);
+
+    // debug off: failed value runs are silent again
+    await app.execCommand('toggle-git-debug', []);
+    app.ctx.run(['log', 'nonexistent-branch']);
+    expect(app.processLog.entries.length).toBe(before + 2);
+  });
+
+  it('b P sets remote.pushDefault to a picked remote', async () => {
+    const root = makeRepo('pushdefault');
+    g(root, 'remote add origin https://example.com/x.git');
+    const app = new TuiApp(root);
+    await app.refresh();
+    (app as unknown as { pickRemote: () => Promise<string | undefined> }).pickRemote = async () => 'origin';
+    await app.execCommand('branch-set-pushdefault', []);
+    expect(g(root, 'config remote.pushDefault').trim()).toBe('origin');
+  });
+});

@@ -102,6 +102,26 @@ export interface MagitBisectState {
   bad?: string;
   good?: string;
   log?: Commit[];
+  /** Bisect terms (BISECT_TERMS; defaults good/bad). */
+  terms?: { good: string; bad: string };
+  /** Raw BISECT_LOG lines (drives the Bisect Log section). */
+  logLines?: string[];
+  firstBad?: string;
+  firstBadSubject?: string;
+  /** Commits left to test between the current good..bad tips. */
+  remaining?: number;
+}
+
+export interface MagitAmState {
+  total?: number;
+  done?: number;
+}
+
+export interface ModuleInfo {
+  name: string;
+  path: string;
+  branch?: string;
+  describe?: string;
 }
 
 export interface MagitRepository {
@@ -116,6 +136,10 @@ export interface MagitRepository {
   stashes: Stash[];
   log: Commit[];
   rebasingState?: MagitRebasingState;
+  amState?: MagitAmState;
+  modules?: ModuleInfo[];
+  /** hash -> cherry marker ('+' unmatched / '-' patch-id equivalent). */
+  cherryMarkers?: Record<string, '+' | '-'>;
   mergingState?: MagitMergingState;
   cherryPickingState?: MagitCherryPickingState;
   revertingState?: MagitRevertingState;

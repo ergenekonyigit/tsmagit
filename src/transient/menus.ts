@@ -167,6 +167,22 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
     },
   ]);
 
+  // ---- C: clone — magit-clone ----
+  menus['clone'] = m('clone', 'Clone repository', [
+    {
+      columns: 2,
+      bindings: [
+        { kind: 'command', key: 'C', description: 'regular', command: 'clone-regular' },
+        { kind: 'command', key: 's', description: 'shallow', command: 'clone-shallow' },
+        { kind: 'command', key: '>', description: 'sparse', command: 'clone-sparse' },
+        { kind: 'command', key: 'b', description: 'bare', command: 'clone-bare' },
+        { kind: 'command', key: 'm', description: 'mirror', command: 'clone-mirror' },
+        { kind: 'command', key: 'd', description: 'shallow since date', command: 'clone-shallow-since' },
+        { kind: 'command', key: 'e', description: 'shallow excluding branch', command: 'clone-shallow-exclude' },
+      ],
+    },
+  ]);
+
   // ---- d: diff — magit-diff ----
   menus['diff'] = m('diff', 'Diffing', [
     {
@@ -188,7 +204,7 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
 
   menus['diff-refresh'] = m('diff-refresh', 'Change diff arguments', [
     {
-      columns: 1,
+      columns: 2,
       bindings: [
         { kind: 'argument', key: '-w', description: 'Ignore whitespace', arg: '-w' },
         { kind: 'argument', key: '-b', description: 'Ignore whitespace changes', arg: '-b' },
@@ -196,8 +212,20 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
         { kind: 'argument', key: '-C', description: 'Detect copies', arg: '-C' },
         { kind: 'argument', key: '-U0', description: 'Context 0', arg: '-U0' },
         { kind: 'argument', key: '-U5', description: 'Context 5', arg: '-U5' },
-        { kind: 'command', key: 'g', description: 'Refresh buffer', command: 'refresh-buffer-args' },
-        { kind: 'command', key: 's', description: 'Set and exit', command: 'refresh-buffer-args' },
+      ],
+    },
+    {
+      columns: 1,
+      title: 'Refresh',
+      bindings: [
+        { kind: 'command', key: 'g', description: 'set local arguments (refresh)', command: 'diff-refresh-buffer' },
+        { kind: 'command', key: 's', description: 'set default arguments', command: 'diff-set-default' },
+        { kind: 'command', key: 'w', description: 'save default arguments', command: 'diff-save-default' },
+        { kind: 'command', key: 't', description: 'toggle hunk refinement', command: 'toggle-refine-hunk' },
+        { kind: 'command', key: 'T', description: 'toggle hunk fontification', command: 'toggle-fontify-hunk' },
+        { kind: 'command', key: 'r', description: 'switch range type', command: 'switch-range-type' },
+        { kind: 'command', key: 'f', description: 'flip revisions', command: 'flip-revs' },
+        { kind: 'command', key: 'F', description: 'toggle file filter', command: 'toggle-file-filter' },
       ],
     },
   ]);
@@ -350,13 +378,14 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
         { kind: 'argument', key: '-N', description: 'No merges', arg: '--no-merges' },
         { kind: 'command', key: 'l', description: 'current branch', command: 'log-current' },
         { kind: 'command', key: 'h', description: 'HEAD', command: 'log-head', level: 0 },
+        { kind: 'command', key: 'u', description: 'related (HEAD, upstream, push)', command: 'log-related' },
         { kind: 'command', key: 'L', description: 'local branches', command: 'log-branches' },
         { kind: 'command', key: 'b', description: 'all branches', command: 'log-all-branches' },
         { kind: 'command', key: 'a', description: 'all references', command: 'log-all' },
-        { kind: 'command', key: 'R', description: 'reflog', command: 'reflog', level: 0 },
+        { kind: 'command', key: 'r', description: 'reflog', command: 'reflog', level: 0 },
         { kind: 'command', key: 'H', description: 'reflog HEAD', command: 'reflog-head' },
         { kind: 'command', key: 's', description: 'shortlog', command: 'shortlog' },
-        { kind: 'command', key: 'o', description: 'other', command: 'log-other' },
+        { kind: 'command', key: 'o', description: 'other revs', command: 'log-other' },
       ],
     },
   ], { incompatible: [['--merges', '--no-merges']] });
@@ -370,7 +399,18 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
         { kind: 'argument', key: '-n500', description: 'Limit 500', arg: '-n500' },
         { kind: 'argument', key: '-g', description: 'graph', arg: '--graph' },
         { kind: 'argument', key: '-p', description: '+patch', arg: '-p' },
-        { kind: 'command', key: 'g', description: 'Refresh buffer', command: 'refresh-buffer-args' },
+      ],
+    },
+    {
+      columns: 1,
+      title: 'Refresh',
+      bindings: [
+        { kind: 'command', key: 'g', description: 'set local arguments (refresh)', command: 'log-refresh-buffer' },
+        { kind: 'command', key: 's', description: 'set default arguments', command: 'log-set-default' },
+        { kind: 'command', key: 'w', description: 'save default arguments', command: 'log-save-default' },
+        { kind: 'command', key: 'L', description: 'toggle margin', command: 'toggle-margin' },
+        { kind: 'command', key: 'l', description: 'cycle margin style', command: 'cycle-margin-style' },
+        { kind: 'command', key: 'd', description: 'toggle margin details', command: 'toggle-margin-details' },
       ],
     },
   ], { incompatible: [['--merges', '--no-merges']] });

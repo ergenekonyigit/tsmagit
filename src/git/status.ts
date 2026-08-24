@@ -6,7 +6,8 @@ import * as TextUtils from './textUtils';
 import { GitTextUtils } from './textUtils';
 import {
   MagitRepository, MagitBranch, MagitChange, Ref, RefType, Stash,
-  MagitRemote, Commit, ChangeStatus, MagitCommitList, MagitUpstreamRef
+  MagitRemote, Commit, ChangeStatus, MagitCommitList, MagitUpstreamRef,
+  MagitAmState, ModuleInfo
 } from './models';
 
 const maxCommitsAheadBehind = 50;
@@ -125,6 +126,8 @@ async function rebasingStatus(root: string): Promise<any> {
   const dotGit = path.join(root, '.git');
   const rebaseApply = path.join(dotGit, 'rebase-apply');
   const rebaseMerge = path.join(dotGit, 'rebase-merge');
+  // an `applying` marker means git am, not a rebase (magit distinguishes too)
+  if (fs.existsSync(path.join(rebaseApply, 'applying'))) return undefined;
   let dir: string | undefined;
   let interactive = false;
   if (fs.existsSync(rebaseApply) && fs.statSync(rebaseApply).isDirectory()) dir = rebaseApply;
@@ -177,23 +180,100 @@ async function sequencerStatus(root: string, kind: 'cherry' | 'revert'): Promise
   return { commits };
 }
 
+async function amStatus(root: string): Promise<MagitAmState | undefined> {
+  const rebaseApply = path.join(root, '.git', 'rebase-apply');
+  if (!fs.existsSync(path.join(rebaseApply, 'applying'))) return undefined;
+  const last = parseInt(readIfExists(path.join(rebaseApply, 'last')) ?? '0');
+  const next = parseInt(readIfExists(path.join(rebaseApply, 'next')) ?? '1');
+  return { total: Number.isFinite(last) ? last : undefined, done: Math.max(0, next - 1) };
+}
+
 async function bisectingStatus(root: string): Promise<any> {
   const bisectLog = readIfExists(path.join(root, '.git', 'BISECT_LOG'));
   if (!bisectLog) return undefined;
-  let bad: string | undefined, good: string[] = [];
-  bisectLog.split('\n').forEach(line => {
-    const badM = /^# bad:\s*\[(.*)\]/.exec(line) ?? /^git bisect bad (\S+)/.exec(line);
-    const goodM = /^# good:\s*\[(.*)\]/.exec(line) ?? /^git bisect good (\S+)/.exec(line);
-    if (badM) bad = badM[1];
-    if (goodM) good.push(goodM[1]);
-  });
-  void good;
-  return { bad };
+  const termsFile = readIfExists(path.join(root, '.git', 'BISECT_TERMS'));
+  let goodTerm = 'good', badTerm = 'bad';
+  const termsM = /^git bisect (good|bad)-terms (\S+) (\S+)|^(\S+) (\S+)$/.exec(termsFile ?? '');
+  void termsM;
+  if (termsFile) {
+    // BISECT_TERMS contains two lines: bad-term then good-term
+    const parts = termsFile.split('\n').map(s => s.trim()).filter(Boolean);
+    if (parts.length >= 2) { badTerm = parts[0]!; goodTerm = parts[1]!; }
+  }
+  let bad: string | undefined, firstBad: string | undefined, firstBadSubject: string | undefined;
+  const goods: string[] = [];
+  const logLines: string[] = [];
+  for (const line of bisectLog.split('\n')) {
+    logLines.push(line);
+    const badStart = new RegExp(`^git bisect ${badTerm} (\\S+)`).exec(line)
+      ?? /^# bad:\s*\[(.*)\]/.exec(line);
+    const goodStart = new RegExp(`^git bisect ${goodTerm}(?: (\\S+))?`).exec(line);
+    const firstBadM = /^# first bad commit: \[([0-9a-f]+)\]\s*(.*)$/.exec(line);
+    if (badStart) bad = badStart[1];
+    if (goodStart && goodStart[1]) goods.push(goodStart[1]);
+    else if (/^# good:\s*\[(.*)\]/.exec(line)) goods.push(/^# good:\s*\[(.*)\]/.exec(line)![1]!);
+    if (firstBadM) { firstBad = firstBadM[1]; firstBadSubject = firstBadM[2]; }
+  }
+  let remaining: number | undefined;
+  const badTip = lastMarked(logLines, badTerm);
+  const goodTip = [...goods].pop();
+  if (badTip && goodTip) {
+    try {
+      const r = await gitRun(root, ['rev-list', '--count', `${goodTip}..${badTip}`]);
+      remaining = parseInt(r.stdout.trim()) || 0;
+    } catch { /* keep undefined */ }
+  }
+  return {
+    bad, good: goodTip, terms: { good: goodTerm, bad: badTerm },
+    logLines, firstBad, firstBadSubject, remaining,
+  };
 }
 
-export async function internalMagitStatus(root: string): Promise<MagitRepository> {
+/** Last sha marked with the given term in BISECT_LOG. */
+function lastMarked(logLines: string[], term: string): string | undefined {
+  for (let i = logLines.length - 1; i >= 0; i--) {
+    const m = new RegExp(`^git bisect ${term} ([0-9a-f]{7,40})`).exec(logLines[i]!);
+    if (m) return m[1];
+  }
+  return undefined;
+}
+
+async function moduleInfos(root: string): Promise<ModuleInfo[]> {
+  const modulesFile = path.join(root, '.gitmodules');
+  if (!fs.existsSync(modulesFile)) return [];
+  const text = fs.readFileSync(modulesFile, 'utf8');
+  const infos: ModuleInfo[] = [];
+  const sectionRe = /\[submodule "([^"]+)"\]([^\[]*)/g;
+  let m: RegExpExecArray | null;
+  while ((m = sectionRe.exec(text))) {
+    const name = m[1]!;
+    const body = m[2] ?? '';
+    const pathM = /^\s*path\s*=\s*(.+)$/m.exec(body);
+    const p = pathM?.[1]?.trim();
+    if (!p) continue;
+    let branch: string | undefined;
+    let describe: string | undefined;
+    try {
+      branch = (await gitRun(root, ['-C', p, 'branch', '--show-current'])).stdout.trim() || undefined;
+    } catch { /* missing checkout */ }
+    try {
+      describe = (await gitRun(root, ['-C', p, 'describe', '--always', '--dirty'])).stdout.trim() || undefined;
+    } catch { /* keep undefined */ }
+    infos.push({ name, path: p, branch, describe });
+  }
+  return infos;
+}
+
+export interface StatusOptions {
+  /** magit-status-show-untracked-files ↔ git var (--untracked-files=X). */
+  untrackedFiles?: 'no' | 'normal' | 'all';
+}
+
+export async function internalMagitStatus(root: string, opts: StatusOptions = {}): Promise<MagitRepository> {
   // porcelain v2 gives index/worktree/merge/untracked states at once
-  const { stdout: statusOut } = await gitRun(root, ['status', '--porcelain=v2', '--branch', '--untracked-files=all']);
+  const statusArgs = ['status', '--porcelain=v2', '--branch'];
+  statusArgs.push(`--untracked-files=${opts.untrackedFiles ?? 'all'}`);
+  const { stdout: statusOut } = await gitRun(root, statusArgs);
 
   const repo: MagitRepository = {
     root,
@@ -313,9 +393,28 @@ export async function internalMagitStatus(root: string): Promise<MagitRepository
   repo.log = headCommit ? await getLog(root) : [];
   repo.mergingState = await mergingStatus(root);
   repo.rebasingState = await rebasingStatus(root);
-  repo.cherryPickingState = await sequencerStatus(root, 'cherry');
-  repo.revertingState = await sequencerStatus(root, 'revert');
+  repo.amState = await amStatus(root);
+  if (!repo.rebasingState && !repo.amState) {
+    // sequencer dirs only matter when no rebase/am is running
+    repo.cherryPickingState = await sequencerStatus(root, 'cherry');
+    repo.revertingState = await sequencerStatus(root, 'revert');
+  }
   repo.bisectState = await bisectingStatus(root);
+  repo.modules = await moduleInfos(root);
+
+  // cherry markers for the status log sections (patch-id equivalence)
+  if (repo.HEAD?.upstream && repo.unpushedCommits.length > 0) {
+    try {
+      const { stdout } = await gitRun(root, ['cherry', '-v', `${upstreamName}`, branchName!]);
+      const markers: Record<string, '+' | '-'> = {};
+      for (const line of stdout.split('\n').filter(Boolean)) {
+        const marker = line.startsWith('+') ? '+' : '-';
+        const hash = line.slice(1, 42).trim();
+        if (hash) markers[hash] = marker;
+      }
+      repo.cherryMarkers = markers;
+    } catch { /* keep undefined */ }
+  }
 
   // remotes
   try {

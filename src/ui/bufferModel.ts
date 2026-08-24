@@ -72,44 +72,38 @@ export class MagitBuffer {
   }
 
   /**
-   * Sections selected by the region (magit's "region beginning/ending on
-   * sibling headings selects multiple same-type sections"). Returns undefined
-   * when the endpoints do not bound a valid sibling selection; the result
-   * always includes the section at point.
+   * Sections selected by the region (magit-region-sections port): the region
+   * must begin and end on sibling headings of one type; anything else is not
+   * a valid section selection and commands fall back to acting at point.
    */
   siblingSectionsInRegion(): { sections: Section[] } | { error: string } {
     const range = this.regionRange();
     if (!range) return { error: 'No region' };
+    // both endpoints must sit on a section heading row
     const startRow = this.rows[range.from]!;
     const endRow = this.rows[range.to]!;
-    // candidate section for an endpoint: nearest visible section whose start
-    // row equals the endpoint (a heading), else its owning section
-    const endpointSection = (idx: number): Section => {
-      const r = this.rows[idx]!;
-      if (r.sectionStart) return r.section;
-      return r.section;
-    };
-    let s0 = endpointSection(range.from);
-    let s1 = endpointSection(range.to);
-    // normalize to compatible siblings: walk up until same parent+type
-    const compat = (a: Section, b: Section): [Section, Section] | undefined => {
-      for (let x: Section | undefined = a; x && !x.isRoot; x = x.parent) {
-        for (let y: Section | undefined = b; y && !y.isRoot; y = y.parent) {
-          if (x.parent === y.parent && x.type === y.type) return [x, y];
-        }
-      }
-      return undefined;
-    };
-    const pair = compat(s0, s1) ?? compat(s1, s0);
-    if (!pair) return { error: 'Region does not select sibling sections of one type' };
-    [s0, s1] = pair;
+    if (!startRow.sectionStart || !endRow.sectionStart) {
+      return { error: 'Region does not begin and end on section headings' };
+    }
+    const s0 = startRow.section;
+    const s1 = endRow.section;
+    if (s0.isRoot || s1.isRoot || s0.parent !== s1.parent || s0.type !== s1.type) {
+      return { error: 'Region does not select sibling sections of one type' };
+    }
     const parent = s0.parent!;
     const i0 = parent.children.indexOf(s0);
     const i1 = parent.children.indexOf(s1);
     const lo = Math.min(i0, i1), hi = Math.max(i0, i1);
     const sections = parent.children.slice(lo, hi + 1);
-    if (!sections.includes(this.currentRow()?.section ?? s0)) {
-      // selection must include the section at point (magit requirement)
+    // selection must include the section at point (or one of its ancestors)
+    const at = this.currentRow()?.section ?? s0;
+    const includesAt = (sec: Section | undefined): boolean => {
+      for (let x = sec; x && !x.isRoot; x = x.parent) {
+        if (sections.includes(x)) return true;
+      }
+      return false;
+    };
+    if (!includesAt(at)) {
       return { error: 'Selection must include the section at point' };
     }
     return { sections };

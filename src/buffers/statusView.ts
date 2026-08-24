@@ -61,19 +61,74 @@ function headLine(repo: MagitRepository): string {
   return line;
 }
 
-function commitListSection(title: string, type: string, commits: Commit[]): Section {
+function commitListSection(title: string, type: string, commits: Commit[], markers?: Record<string, '+' | '-'>): Section {
   const s = new Section(type, title);
   for (const c of commits) {
-    s.addLine(`${c.hash.slice(0, 7)} ${c.message}`, { value: c, action: 'show-commit' });
+    const marker = markers?.[c.hash] ? `${markers[c.hash]} ` : '';
+    s.addLine(`${marker}${c.hash.slice(0, 7)} ${c.message}`, { value: c, action: 'show-commit' });
   }
   if (commits.length === 0) s.addLine('Nothing to show', { style: 'dim' });
   return s;
 }
 
+/** commitListSection variant honoring the log margin (L L in status). */
+function marginCommitListSection(title: string, type: string, commits: Commit[], margin: NonNullable<StatusViewOptions['margin']>, markers?: Record<string, '+' | '-'>): Section {
+  const s = new Section(type, title);
+  for (const c of commits) {
+    const marker = markers?.[c.hash] ? `${markers[c.hash]} ` : '';
+    const age = ageCell(c.authorDate, margin.style);
+    const author = margin.details && c.authorName ? ` ${c.authorName.slice(0, 10)}` : '';
+    const prefix = `[${age}${author}] `;
+    s.addLine(`${prefix}${marker}${c.hash.slice(0, 7)} ${c.message}`, { value: c, action: 'show-commit' });
+  }
+  if (commits.length === 0) s.addLine('Nothing to show', { style: 'dim' });
+  return s;
+}
+
+function ageCell(dateIso: string | undefined, style: 'age' | 'age-abbreviated' | 'date'): string {
+  if (!dateIso) return '';
+  if (style === 'date') return dateIso.slice(0, 10);
+  const t = Date.parse(dateIso);
+  if (!Number.isFinite(t)) return '';
+  const secs = Math.max(0, Math.floor((Date.now() - t) / 1000));
+  const units: Array<[string, number, string]> = [
+    ['year', 31536000, 'y'], ['month', 2592000, 'm'], ['week', 604800, 'w'],
+    ['day', 86400, 'd'], ['hour', 3600, 'h'], ['minute', 60, 'mn'],
+  ];
+  for (const [name, size, abbrev] of units) {
+    const n = Math.floor(secs / size);
+    if (n > 0) {
+      return style === 'age-abbreviated'
+        ? `${n}${abbrev}`
+        : n === 1 ? `1 ${name} ago` : `${n} ${name}s ago`;
+    }
+  }
+  return 'now';
+}
+
 export interface StatusSectionHook {
   /** magit-insert-* function name this hook ports. */
   name: string;
-  insert: (repo: MagitRepository) => Section | undefined;
+  insert: (repo: MagitRepository, opts: StatusViewOptions) => Section | undefined;
+}
+
+export interface StatusViewOptions {
+  /** Buffer diff file filter (`D F`): restrict listed files. */
+  fileFilter?: string[];
+  /** magit-status-file-list-limit analog: cap files per section. */
+  fileLimit?: number;
+  /** magit-log-section-commit-count analog for Recent commits. */
+  logSectionCount?: number;
+  /** Log margin applied to commit-list rows (Refreshing Logs row). */
+  margin?: { shown: boolean; style: 'age' | 'age-abbreviated' | 'date'; details: boolean };
+}
+
+/** Cap a change list per the buffer's file filter and list limit. */
+function applyFileOpts(changes: MagitChange[], opts: StatusViewOptions): MagitChange[] {
+  let out = changes;
+  if (opts.fileFilter?.length) out = out.filter(c => opts.fileFilter!.includes(c.file));
+  if (opts.fileLimit !== undefined && out.length > opts.fileLimit) return out.slice(0, opts.fileLimit);
+  return out;
 }
 
 export const STATUS_SECTION_HOOKS: StatusSectionHook[] = [
@@ -81,6 +136,13 @@ export const STATUS_SECTION_HOOKS: StatusSectionHook[] = [
     name: 'magit-insert-status-headers',
     insert: repo => {
       const header = new Section('header', '');
+      if (repo.HEAD) {
+        const pr = repo.HEAD.pushRemote?.remote;
+        if (pr) {
+          const same = repo.HEAD.upstream && repo.HEAD.upstream.remote === pr;
+          header.addLine(`Push:     ${pr}${same ? ' (same as upstream)' : ''}`);
+        }
+      }
       header.addLine(headLine(repo));
       if (repo.HEAD?.tag) header.addLine(`Tag:      ${repo.HEAD.tag.name}`);
       if (repo.bisectState) header.addLine('Bisecting in progress' + (repo.bisectState.bad ? ` (bad: ${repo.bisectState.bad})` : ''));
@@ -113,6 +175,18 @@ export const STATUS_SECTION_HOOKS: StatusSectionHook[] = [
     },
   },
   {
+    name: 'magit-insert-am-sequence',
+    insert: repo => {
+      if (!repo.amState) return undefined;
+      const total = repo.amState.total ?? 0;
+      const done = repo.amState.done ?? 0;
+      const s = new Section('am-done', `Applying patches (${done}/${total}):`);
+      s.hookName = 'magit-insert-am-sequence';
+      s.addLine(`Patch ${Math.min(done + 1, total || 1)} of ${total || '?'}`, { style: 'dim' });
+      return s;
+    },
+  },
+  {
     name: 'magit-insert-sequencer-sequence',
     insert: repo => {
       if (repo.cherryPickingState) {
@@ -129,37 +203,91 @@ export const STATUS_SECTION_HOOKS: StatusSectionHook[] = [
     },
   },
   {
-    name: 'magit-insert-untracked-files',
+    name: 'magit-insert-bisect-output',
     insert: repo => {
-      if (repo.untrackedFiles.length === 0) return undefined;
+      const bs = repo.bisectState;
+      if (!bs) return undefined;
+      const s = new Section('bisect-output', '');
+      s.hookName = 'magit-insert-bisect-output';
+      if (bs.firstBad) s.addLine(`${bs.firstBad.slice(0, 7)} is the first bad commit`, { style: 'error' });
+      else if (bs.remaining !== undefined) s.addLine(`Bisecting: ${bs.remaining} revision${bs.remaining === 1 ? '' : 's'} left to test after this`);
+      else s.addLine('Bisecting in progress');
+      return s;
+    },
+  },
+  {
+    name: 'magit-insert-bisect-rest',
+    insert: repo => {
+      const bs = repo.bisectState;
+      if (!bs || bs.remaining === undefined || bs.remaining === 0) return undefined;
+      const s = new Section('bisect-rest', `Bisect Rest (${bs.remaining} revisions left):`);
+      s.hookName = 'magit-insert-bisect-rest';
+      return s;
+    },
+  },
+  {
+    name: 'magit-insert-bisect-log',
+    insert: repo => {
+      const bs = repo.bisectState;
+      if (!bs?.logLines?.length) return undefined;
+      const s = new Section('bisect-log', 'Bisect Log:');
+      s.hookName = 'magit-insert-bisect-log';
+      for (const line of bs.logLines) s.addLine(line);
+      return s;
+    },
+  },
+  {
+    name: 'magit-insert-modules',
+    insert: repo => {
+      if (repo.modules === undefined || repo.modules.length === 0) return undefined;
+      const overview = new Section('modules', 'Modules:');
+      overview.hookName = 'magit-insert-modules';
+      for (const m of repo.modules) {
+        const sec = new Section('module',
+          `${m.path.padEnd(24)}${(m.branch ?? '-').padEnd(20)}${m.describe ?? ''}`,
+          m);
+        sec.hookName = 'magit-insert-module';
+        overview.addSection(sec);
+      }
+      return overview;
+    },
+  },
+  {
+    name: 'magit-insert-untracked-files',
+    insert: (repo, opts) => {
+      const files = applyFileOpts(repo.untrackedFiles, opts);
+      if (files.length === 0) return undefined;
       const untracked = new Section('untracked', 'Untracked files:');
-      repo.untrackedFiles.forEach(c => untracked.addSection(new Section('file', changeLabel(c), { change: c, kind: 'untracked' })));
+      files.forEach(c => untracked.addSection(new Section('file', changeLabel(c), { change: c, kind: 'untracked' })));
       untracked.hookName = 'magit-insert-untracked-files';
       return untracked;
     },
   },
   {
     name: 'magit-insert-unstaged-changes',
-    insert: repo => {
-      if (repo.workingTreeChanges.length === 0 && repo.mergeChanges.length === 0) return undefined;
-      if (repo.mergeChanges.length > 0) {
+    insert: (repo, opts) => {
+      const wts = applyFileOpts(repo.workingTreeChanges, opts);
+      const mergeChanges = applyFileOpts(repo.mergeChanges, opts);
+      if (wts.length === 0 && mergeChanges.length === 0) return undefined;
+      if (mergeChanges.length > 0) {
         const s = new Section('unmerged', 'Unmerged into:');
-        repo.mergeChanges.forEach(c => s.addSection(fileSection(c, 'unmerged')));
+        mergeChanges.forEach(c => s.addSection(fileSection(c, 'unmerged')));
         s.hookName = 'magit-insert-unstaged-changes';
         return s;
       }
       const unstaged = new Section('unstaged', 'Unstaged changes:');
-      repo.workingTreeChanges.forEach(c => unstaged.addSection(fileSection(c, 'unstaged')));
+      wts.forEach(c => unstaged.addSection(fileSection(c, 'unstaged')));
       unstaged.hookName = 'magit-insert-unstaged-changes';
       return unstaged;
     },
   },
   {
     name: 'magit-insert-staged-changes',
-    insert: repo => {
-      if (repo.indexChanges.length === 0) return undefined;
+    insert: (repo, opts) => {
+      const idx = applyFileOpts(repo.indexChanges, opts);
+      if (idx.length === 0) return undefined;
       const staged = new Section('staged', 'Staged changes:');
-      repo.indexChanges.forEach(c => staged.addSection(fileSection(c, 'staged')));
+      idx.forEach(c => staged.addSection(fileSection(c, 'staged')));
       staged.hookName = 'magit-insert-staged-changes';
       return staged;
     },
@@ -177,10 +305,13 @@ export const STATUS_SECTION_HOOKS: StatusSectionHook[] = [
     },
   },
   {
+    // pushremote precedes upstream; vanishes when it equals the upstream
     name: 'magit-insert-unpushed-to-pushremote',
     insert: repo => {
       const pr = repo.HEAD?.pushRemote?.remote;
-      if (!pr || repo.unpushedCommits.length === 0) return undefined;
+      const up = repo.HEAD?.upstream?.remote;
+      if (!pr || !repo.unpushedCommits.length) return undefined;
+      if (up === pr) return undefined;
       const s = commitListSection(`Unpushed to ${pr}:`, 'unpushed-pushremote', repo.unpushedCommits);
       s.hookName = 'magit-insert-unpushed-to-pushremote';
       return s;
@@ -188,19 +319,41 @@ export const STATUS_SECTION_HOOKS: StatusSectionHook[] = [
   },
   {
     name: 'magit-insert-unpushed-to-upstream-or-recent',
-    insert: repo => {
+    insert: (repo, opts) => {
       const upstreamName = repo.HEAD?.upstream ? `${repo.HEAD.upstream.remote}/${repo.HEAD.upstream.name}` : undefined;
       if (upstreamName && repo.unpushedCommits.length > 0) {
-        const s = commitListSection(`Unpushed to ${upstreamName}:`, 'unpushed', repo.unpushedCommits);
+        const s = opts.margin?.shown
+          ? marginCommitListSection(`Unpushed to ${upstreamName}:`, 'unpushed', repo.unpushedCommits, opts.margin, repo.cherryMarkers)
+          : commitListSection(`Unpushed to ${upstreamName}:`, 'unpushed', repo.unpushedCommits, repo.cherryMarkers);
         s.hookName = 'magit-insert-unpushed-to-upstream-or-recent';
         return s;
       }
       const log = new Section('recent', 'Recent commits:');
       log.hookName = 'magit-insert-unpushed-to-upstream-or-recent';
-      for (const c of repo.log.slice(0, 10)) {
-        log.addLine(`${c.hash.slice(0, 7)} ${c.message}`, { value: c, action: 'show-commit' });
+      for (const c of repo.log.slice(0, opts.logSectionCount ?? 10)) {
+        if (opts.margin?.shown) {
+          const age = ageCell(c.authorDate, opts.margin.style);
+          const author = opts.margin.details && c.authorName ? ` ${c.authorName.slice(0, 10)}` : '';
+          log.addLine(`[${age}${author}] ${c.hash.slice(0, 7)} ${c.message}`, { value: c, action: 'show-commit' });
+        } else {
+          log.addLine(`${c.hash.slice(0, 7)} ${c.message}`, { value: c, action: 'show-commit' });
+        }
       }
       return log;
+    },
+  },
+  {
+    // unpulled-from-pushremote precedes unpulled-from-upstream
+    name: 'magit-insert-unpulled-from-pushremote',
+    insert: repo => {
+      const pr = repo.HEAD?.pushRemote;
+      const up = repo.HEAD?.upstream;
+      if (!pr || !up || pr.remote === up.remote) return undefined;
+      const commits = [...pr.behind?.commits ?? []];
+      if (commits.length === 0) return undefined;
+      const s = commitListSection(`Unpulled from ${pr.remote}/${pr.name}:`, 'unpulled-pushremote', commits);
+      s.hookName = 'magit-insert-unpulled-from-pushremote';
+      return s;
     },
   },
   {
@@ -216,10 +369,10 @@ export const STATUS_SECTION_HOOKS: StatusSectionHook[] = [
 ];
 
 /** Build the whole status view by running the section hooks in order. */
-export function buildStatusSections(repo: MagitRepository): Section[] {
+export function buildStatusSections(repo: MagitRepository, viewOpts: StatusViewOptions = {}): Section[] {
   const root = new Section('root');
   for (const hook of STATUS_SECTION_HOOKS) {
-    const sec = hook.insert(repo);
+    const sec = hook.insert(repo, viewOpts);
     if (sec) root.addSection(sec);
   }
   return [root];

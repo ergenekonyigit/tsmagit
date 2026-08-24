@@ -29,3 +29,11 @@ _Avoid_: done/wip/todo
 
 **Transient**:
 A popup menu of prefixed commands with toggleable arguments (magit-transient's model, kept verbatim).
+
+**View**:
+The terminal stand-in for one magit buffer: a named, full-screen presentation. A mode+repo pair admits at most one unlocked view; locking pins a view to its value.
+_Avoid_: buffer, pane, tab
+
+**Editor handoff**:
+Suspending the interface so an external editor can edit a file in place, its exit code deciding whether the operation proceeds or cancels.
+_Avoid_: embedded editor, editor integration
