@@ -47,7 +47,7 @@ export class GitContext {
         encoding: 'utf8',
         input: input ?? '',
         maxBuffer: 64 * 1024 * 1024,
-        env: { ...process.env, GIT_PAGER: 'cat', PAGER: 'cat', ...opts?.env },
+        env: { ...process.env, GIT_PAGER: 'cat', PAGER: 'cat', GIT_TERMINAL_PROMPT: '0', ...opts?.env },
       };
       const r = execFileSync(this.executable, [...GIT_GLOBAL_ARGUMENTS, ...args], o);
       const res = { code: 0, stdout: r ?? '', stderr: '' };
@@ -82,7 +82,7 @@ export class GitContext {
       const child = spawn(program, args, {
         stdio: 'inherit',
         cwd: this.repoRoot,
-        env: { ...process.env, ...opts?.env },
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...opts?.env },
       });
       child.on('close', c => resolve(c ?? 0));
       child.on('error', () => resolve(127));

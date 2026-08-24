@@ -10,10 +10,8 @@ import { GitContext } from '../src/commands/context';
 import * as remoteNet from '../src/git/remote';
 import * as patchOps from '../src/git/patches';
 
-// Isolate fixtures from the developer machine's global/system gitconfig
-// (e.g. pull.rebase=true would turn every pull into a rebase).
-process.env.GIT_CONFIG_GLOBAL = '/dev/null';
-process.env.GIT_CONFIG_SYSTEM = '/dev/null';
+// Global/system gitconfig isolation and non-interactive git live in
+// test/setup-env.ts (wired via vitest.config.ts for every test file).
 process.env.GIT_CONFIG_NOSYSTEM = '1';
 
 function tmp(name: string): string {
@@ -208,7 +206,6 @@ describe('E2E M4 tracer: merged pull-or-fetch popup against a local remote', () 
   });
 
   it('fetch-upstream fallback chain fetches from the single remote', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makeFixture('fallback');
     // break the upstream config: no branch.master.remote
@@ -222,7 +219,6 @@ describe('E2E M4 tracer: merged pull-or-fetch popup against a local remote', () 
   });
 
   it('fetch-pushremote configures the push-remote first when unusable', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makeFixture('fr-push');
     const app = new TuiApp(f.root);
@@ -253,7 +249,6 @@ describe('E2E M4 tracer: merged pull-or-fetch popup against a local remote', () 
   });
 
   it('pull-upstream fast-forwards through the editor session without opening it', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makeFixture('pull-ff');
     const clone2 = makeClone(f, 'clone2');
@@ -302,7 +297,6 @@ describe('E2E M4 tracer: merged pull-or-fetch popup against a local remote', () 
   });
 
   it('pull-pushremote selects+sets the variable when unconfigured', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makeFixture('pl-push');
     const clone2 = makeClone(f, 'clone2');
@@ -323,7 +317,6 @@ describe('E2E M4 tracer: merged pull-or-fetch popup against a local remote', () 
   });
 
   it('pull-other splits REMOTE/BRANCH and pulls it', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makeFixture('pl-other');
     const clone2 = makeClone(f, 'clone2');
@@ -345,7 +338,6 @@ describe('E2E M4 tracer: merged pull-or-fetch popup against a local remote', () 
 
 describe('E2E M4: remote commands', () => {
   it('M a adds with -f default arg and ask-if-unset sets pushDefault', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makeFixture('rem-add');
     const second = path.join(f.base, 'second.git');
@@ -366,7 +358,6 @@ describe('E2E M4: remote commands', () => {
   });
 
   it('M r renames and cleans up push variables', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makeFixture('rem-ren');
     f.g(f.root, 'config remote.pushDefault origin');
@@ -396,7 +387,6 @@ describe('E2E M4: remote commands', () => {
   });
 
   it('M P prunes a stale refspec, deletes its branches, logs verbatim wording', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makeFixture('prune-specs');
     execSync(`git push -q file://${f.bare} master:feature`, { cwd: f.root });
@@ -457,7 +447,6 @@ describe('E2E M4: remote commands', () => {
   });
 
   it('remote variables: url editing diffs values; tagOpt cycles choices', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makeFixture('rem-vars');
     const app = new TuiApp(f.root);
@@ -469,18 +458,25 @@ describe('E2E M4: remote commands', () => {
     const urls = f.g(f.root, 'config --get-all remote.origin.url').trim().split('\n');
     expect(urls).toHaveLength(2);
 
-    // tagOpt cycle: unset -> --no-tags -> --tags -> unset
+    // tagOpt cycle wraps last->first like lisp; unset only reachable via C-u
     const tagCtx = ctxOf(f.root);
     await app.execCommand('remote-var-tagopt', []);
     expect(tagCtx.config('remote.origin.tagOpt')).toBe('--no-tags');
     await app.execCommand('remote-var-tagopt', []);
     expect(tagCtx.config('remote.origin.tagOpt')).toBe('--tags');
+    await app.execCommand('remote-var-tagopt', []); // --tags -> --no-tags (wrap)
+    expect(tagCtx.config('remote.origin.tagOpt')).toBe('--no-tags');
+
+    // C-u read: empty input is the "(unset)" choice [lisp]
+    const cusApp = app as unknown as { lastCus: number; prompt: () => Promise<string> };
+    cusApp.lastCus = 1;
+    cusApp.prompt = async () => '';
     await app.execCommand('remote-var-tagopt', []);
     expect(tagCtx.config('remote.origin.tagOpt')).toBeUndefined();
+    cusApp.lastCus = 0;
   });
 
   it('followRemoteHEAD cycles create/always/warn', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makeFixture('rem-head');
     const app = new TuiApp(f.root);
@@ -494,7 +490,6 @@ describe('E2E M4: remote commands', () => {
 
 describe('E2E M4: pushing verification cells', () => {
   it('P p pushes fully qualified refs/heads/B:refs/heads/B via push-remote', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makeFixture('push-pr');
     f.g(f.root, 'config branch.master.pushRemote origin');
@@ -509,7 +504,6 @@ describe('E2E M4: pushing verification cells', () => {
   });
 
   it('P u uses the raw B:MERGE refspec', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makeFixture('push-up');
     fs.writeFileSync(path.join(f.root, 'u.txt'), 'u\n');
@@ -522,7 +516,6 @@ describe('E2E M4: pushing verification cells', () => {
   });
 
   it('P T pushes a tag to the single remote without prompting', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makeFixture('push-tag');
     f.g(f.root, 'tag v1');
@@ -550,7 +543,6 @@ describe('E2E M4: plain patches (W)', () => {
   }
 
   it('W c dwim turns a single commit into X^..X and writes patch files', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makePatchRepo('wc-single');
     const app = new TuiApp(f.root);
@@ -564,7 +556,6 @@ describe('E2E M4: plain patches (W)', () => {
   });
 
   it('W c visits the cover letter when requested', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makePatchRepo('wc-cover');
     const app = new TuiApp(f.root);
@@ -575,8 +566,23 @@ describe('E2E M4: plain patches (W)', () => {
     expect(app.views.all.some(b => b.mode.title.includes('0000-cover-letter.patch'))).toBe(true);
   });
 
+  it('W c honors --output-directory for patches and the visited cover letter', async () => {
+    const { TuiApp } = await import('../src/ui/tui');
+    const f = makePatchRepo('wc-outdir');
+    const app = new TuiApp(f.root);
+    await app.refresh();
+    const head = f.g(f.root, 'rev-parse HEAD').trim();
+    (app as unknown as { prompt: () => Promise<string> }).prompt = async () => head;
+    // [lisp] all transient args pass through to format-patch verbatim
+    await app.execCommand('patch-create-run', ['--cover-letter', '--reroll-count=2', '--output-directory=out']);
+    expect(fs.existsSync(path.join(f.root, 'out', 'v2-0001-third.patch'))).toBe(true);
+    expect(fs.existsSync(path.join(f.root, 'out', 'v2-0000-cover-letter.patch'))).toBe(true);
+    // nothing leaked into the repo root
+    expect(fs.existsSync(path.join(f.root, 'v2-0001-third.patch'))).toBe(false);
+    expect(app.views.all.some(b => b.mode.title.includes('v2-0000-cover-letter.patch'))).toBe(true);
+  });
+
   it('W s saves the diff buffer honoring the exclude policy; C-x C-w bound', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makePatchRepo('ws-save');
     fs.appendFileSync(path.join(f.root, 'g.txt'), 'more\n');
@@ -599,7 +605,6 @@ describe('E2E M4: plain patches (W)', () => {
   });
 
   it('refuses non-diff buffers with the lisp wording', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makePatchRepo('ws-wrong');
     const app = new TuiApp(f.root);
@@ -609,7 +614,6 @@ describe('E2E M4: plain patches (W)', () => {
   });
 
   it('W a applies a saved plain patch back onto the worktree', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makePatchRepo('wa-apply');
     fs.appendFileSync(path.join(f.root, 'g.txt'), 'applied-line\n');
@@ -626,7 +630,6 @@ describe('E2E M4: plain patches (W)', () => {
   });
 
   it('W r captures git request-pull output into the viewer', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const f = makePatchRepo('wr-request');
     const app = new TuiApp(f.root);
@@ -676,7 +679,6 @@ describe('E2E M4: maildir patches (w, git-am)', () => {
   });
 
   it('conflicting am flips amInProgress; abort restores the pre-am state', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const { f, patch } = repoWithPatch('am-abort');
     const app = new TuiApp(f.root);
@@ -707,7 +709,6 @@ describe('E2E M4: maildir patches (w, git-am)', () => {
   });
 
   it('am continue finishes the sequence after resolving conflicts', async () => {
-    process.env.GIT_TERMINAL_PROMPT = '0';
     const { TuiApp } = await import('../src/ui/tui');
     const { f, patch } = repoWithPatch('am-cont');
     const app = new TuiApp(f.root);

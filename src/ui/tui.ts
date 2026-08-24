@@ -1638,14 +1638,7 @@ export class TuiApp {
       case 'remote-var-tagopt': {
         const scope = await this.resolveRemoteVarScope('tagOpt');
         if (!scope) return;
-        // choices cycle: --no-tags -> --tags -> unset -> --no-tags
-        const choices = ['--no-tags', '--tags'];
-        const variable = `remote.${scope}.tagOpt`;
-        const cur = ctx.config(variable);
-        const idx = cur ? choices.indexOf(cur) : -1;
-        const next = choices[idx + 1];
-        if (next) { ctx.setConfig(variable, next); this.statusMessage = `${variable} = ${next}`; }
-        else { ctx.run(['config', '--unset', variable]); this.statusMessage = `Unset ${variable}`; }
+        await this.cycleRemoteVarChoice(`remote.${scope}.tagOpt`, ['--no-tags', '--tags']);
         this.remoteConfigureScope = undefined;
         await this.refresh();
         this.draw();
@@ -1654,13 +1647,7 @@ export class TuiApp {
       case 'remote-var-head': {
         const scope = await this.resolveRemoteVarScope('followRemoteHEAD');
         if (!scope) return;
-        const choices = ['create', 'always', 'warn'];
-        const variable = `remote.${scope}.followRemoteHEAD`;
-        const cur = ctx.config(variable);
-        const idx = cur ? choices.indexOf(cur) : -1;
-        const next = choices[idx + 1];
-        if (next) { ctx.setConfig(variable, next); this.statusMessage = `${variable} = ${next}`; }
-        else { ctx.run(['config', '--unset', variable]); this.statusMessage = `Unset ${variable}`; }
+        await this.cycleRemoteVarChoice(`remote.${scope}.followRemoteHEAD`, ['create', 'always', 'warn']);
         this.remoteConfigureScope = undefined;
         await this.refresh();
         this.draw();
@@ -1681,8 +1668,9 @@ export class TuiApp {
         return;
       }
       case 'fetch-upstream': {
-        // fallback chain via magit-get-current-remote t [lisp]
-        const remote = remoteNet.getCurrentRemote(ctx, { allowUnnamed: false });
+        // fallback chain via magit-get-current-remote t [lisp]; allowUnnamed
+        // so a bare-url upstream can be fetched from directly
+        const remote = remoteNet.getCurrentRemote(ctx, { allowUnnamed: true });
         if (!remote) {
           this.statusMessage = 'The "current" remote could not be determined';
           this.draw();
@@ -2723,8 +2711,7 @@ export class TuiApp {
           this.draw();
           return;
         }
-        const restArgs = args.filter(a => !a.startsWith('--output-directory='));
-        await this.run(() => ctx.runChecked(['format-patch', range!, ...restArgs]), 'Created patches');
+        await this.run(() => ctx.runChecked(['format-patch', range!, ...args]), 'Created patches');
         const cover = patchOps.coverLetterPath(args, ctx.repoRoot);
         if (cover && require('fs').existsSync(cover)) {
           this.showTextBuffer(require('path').basename(cover), require('fs').readFileSync(cover, 'utf8'));
@@ -2736,7 +2723,9 @@ export class TuiApp {
         return;
       case 'patch-apply-run': {
         const def = this.changeInfoAtPoint()?.file;
-        const input = await this.prompt(def ? `Apply patch (${def})` : 'Apply patch');
+        let input = await this.prompt(def ? `Apply patch (${def})` : 'Apply patch');
+        // [lisp] read-file-name: RET with empty input returns the default
+        if (!input && def) input = def;
         if (!input) { this.transient.open('patch-apply'); return; }
         const file = require('path').isAbsolute(input) ? input : require('path').join(ctx.repoRoot, input);
         await this.run(() => ctx.runChecked(['apply', ...argStr, '--', file]), 'Applied patch');
@@ -2778,7 +2767,9 @@ export class TuiApp {
         }
         if (!files?.length) {
           const def = this.changeInfoAtPoint()?.file;
-          const input = await this.prompt(def ? `Apply patch (${def})` : 'Apply patch');
+          let input = await this.prompt(def ? `Apply patch (${def})` : 'Apply patch');
+          // [lisp] read-file-name: RET with empty input returns the default
+          if (!input && def) input = def;
           if (!input) return;
           files = [input];
         }
@@ -2964,6 +2955,28 @@ export class TuiApp {
     this.statusMessage = next.length ? `remote.${remote}.${push ? 'pushurl' : 'url'} = ${next.join(', ')}` : `Unset remote.${remote}.${push ? 'pushurl' : 'url'}`;
   }
 
+  /**
+   * magit--git-variable:choices port: the default read cycles through the
+   * choice list and WRAPS last->first (magit-transient.el:95-115); unset is
+   * only reachable via the C-u read, which prompts for an explicit choice
+   * or an empty input meaning "(unset)".
+   */
+  private async cycleRemoteVarChoice(variable: string, choices: string[]): Promise<void> {
+    const ctx = this.ctx;
+    const cur = ctx.config(variable);
+    if (this.lastCus > 0) {
+      const v = (await this.prompt(`Set \`${variable}' to`, cur ?? '')).trim();
+      if (v && !choices.includes(v)) { this.statusMessage = 'Abort'; this.draw(); return; }
+      if (v) { ctx.setConfig(variable, v); this.statusMessage = `${variable} = ${v}`; }
+      else { ctx.run(['config', '--unset', variable]); this.statusMessage = `Unset ${variable}`; }
+      return;
+    }
+    const idx = cur ? choices.indexOf(cur) : -1;
+    const next = choices[(idx + 1) % choices.length]!;
+    ctx.setConfig(variable, next);
+    this.statusMessage = `${variable} = ${next}`;
+  }
+
   /** magit-remote-prune-refspecs port with verbatim prompt wordings. */
   private async remotePruneRefspecs(): Promise<void> {
     const ctx = this.ctx;
@@ -2973,7 +2986,8 @@ export class TuiApp {
     const allSpecs = remoteNet.getConfigAll(ctx, variable);
     const stale = remoteNet.staleRefspecs(ctx, remote);
     if (stale.length === 0) {
-      this.statusMessage = `No stale refspecs for remote ${remote}`;
+      // [lisp] message uses %S: the remote name surfaces in sexp form
+      this.statusMessage = `No stale refspecs for remote "${remote}"`;
       this.draw();
       return;
     }
@@ -2997,13 +3011,25 @@ export class TuiApp {
       this.draw();
       return;
     }
-    // confirm per shape: single refspec+branch vs item list [lisp]
+    // confirm per lisp shapes (magit-remote.el:206-215): empty items skip,
+    // single refspec names itself, several refspecs take the item list
     let ok: boolean;
-    if (stale.length === 1 && stale[0]!.refs.length <= 1) {
-      ok = await this.gatedConfirm({
-        action: 'prune-stale-refspecs',
-        prompt: `Prune stale refspec ${stale[0]!.refspec} and branch ${stale[0]!.refs[0] ?? ''}`,
-      });
+    if (stale.length === 1) {
+      const s = stale[0]!;
+      if (s.refs.length === 0) {
+        ok = true; // magit-confirm with no items proceeds
+      } else if (s.refs.length === 1) {
+        ok = await this.gatedConfirm({
+          action: 'prune-stale-refspecs',
+          prompt: `Prune stale refspec ${s.refspec} and branch ${s.refs[0]}`,
+        });
+      } else {
+        ok = await this.gatedConfirm({
+          action: 'prune-stale-refspecs',
+          pluralPrompt: `Prune stale refspec ${s.refspec} and ${s.refs.length} branches`,
+          items: s.refs.map(r => `  ${r}`),
+        });
+      }
     } else {
       const items = stale.map(s => `${s.refspec}\n${s.refs.map(r => `  ${r}`).join('\n')}`);
       const total = stale.reduce((n, s) => n + s.refs.length, 0);

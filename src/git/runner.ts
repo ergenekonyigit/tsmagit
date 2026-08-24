@@ -41,7 +41,7 @@ export function findRepoRoot(startDir?: string): string | undefined {
 
 export function gitRun(repoRoot: string, args: string[], input?: string): Promise<GitResult> {
   return new Promise((resolve, reject) => {
-    const opts: SpawnOptions = { cwd: repoRoot, env: { ...process.env, GIT_PAGER: 'cat', PAGER: 'cat' } };
+    const opts: SpawnOptions = { cwd: repoRoot, env: { ...process.env, GIT_PAGER: 'cat', PAGER: 'cat', GIT_TERMINAL_PROMPT: '0' } };
     const child = spawn('git', [...GIT_GLOBAL_ARGUMENTS, ...args], opts);
     let stdout = '', stderr = '';
     child.stdout!.on('data', d => (stdout += d));

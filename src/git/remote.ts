@@ -59,7 +59,8 @@ export function upstreamRemoteName(ctx: GitContext, branch?: string): string | u
 
 /** magit--unnamed-upstream-p port: url-style remote + refs/-prefixed merge. */
 export function unnamedUpstreamP(remote?: string, merge?: string): boolean {
-  return !!remote && /(^\.?\/|[:@])/.test(remote) && !!merge && merge.startsWith('refs/');
+  // lisp regexp "\`\.\{0,2\}/|[:@]": leading "/", "./" or "../", else :/@
+  return !!remote && /(^\.?\.?\/|[:@])/.test(remote) && !!merge && merge.startsWith('refs/');
 }
 
 /** magit--valid-upstream-p port: named-or-local remote + refs/ merge spec. */
@@ -154,11 +155,13 @@ function listRemoteBranches(ctx: GitContext, remote: string): string[] {
     .filter(ref => !ref.endsWith('/HEAD'));
 }
 
-/** Branches still offered by the remote itself, as full refnames [lisp]. */
+/** Refs still advertised by the remote itself, as full refnames [lisp]. */
 function remoteListRefs(ctx: GitContext, remote: string): string[] {
-  const url = ctx.config(`remote.${remote}.url`) ?? remote;
-  const r = ctx.run(['ls-remote', '--heads', url]);
+  // magit-remote-list-refs: every advertised ref (tags included) minus
+  // peeled "^{}" lines; the name resolves via git (insteadOf-safe)
+  const r = ctx.run(['ls-remote', remote]);
   return r.stdout.split('\n').filter(Boolean)
+    .filter(l => !l.endsWith('^{}'))
     .map(l => l.split('\t')[1] ?? '')
     .filter(Boolean);
 }

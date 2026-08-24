@@ -153,7 +153,9 @@ export function spawnLogged(
     const argv = program === 'shell' ? ['sh', '-c', entry.args[0] ?? ''] : ['git', ...args];
     const child = spawn(argv[0]!, argv.slice(1), {
       cwd: cwd ?? ctx.repoRoot,
-      env: { ...process.env, GIT_PAGER: 'cat', PAGER: 'cat' },
+      // GIT_TERMINAL_PROMPT=0 keeps network ops non-interactive ([MAP:process]):
+      // git opens /dev/tty for credentials regardless of stdio plumbing
+      env: { ...process.env, GIT_PAGER: 'cat', PAGER: 'cat', GIT_TERMINAL_PROMPT: '0' },
       stdio: ['inherit', 'pipe', 'pipe'],
     });
     hooks.onSpawn?.(entry, child);
