@@ -249,12 +249,14 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
   ]);
 
   // ---- f: fetch — magit-fetch (split default) ----
+  // [lisp]: -u --unshallow is a level-7 suffix; surfaced per the M3 ruling.
   menus['fetch'] = m('fetch', 'Fetch from remote(s)', [
     {
       columns: 2,
       bindings: [
         { kind: 'argument', key: '-p', description: 'Prune stale remote-tracking branches', arg: '--prune' },
         { kind: 'argument', key: '-t', description: 'Fetch all tags', arg: '--tags' },
+        { kind: 'argument', key: '-u', description: 'Fetch full history', arg: '--unshallow' },
         { kind: 'argument', key: '-F', description: 'Force', arg: '--force' },
         { kind: 'command', key: 'p', description: 'from pushremote', command: 'fetch-pushremote' },
         { kind: 'command', key: 'u', description: 'from upstream', command: 'fetch-upstream', when: () => ifRemote },
@@ -265,32 +267,53 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
         { kind: 'submenu', key: 'm', description: 'submodules', menu: 'fetch-modules' },
       ],
     },
+    {
+      columns: 1,
+      title: 'Configure',
+      bindings: [
+        { kind: 'submenu', key: 'C', description: 'variables...', menu: 'branch-config-vars' },
+      ],
+    },
   ]);
 
   menus['fetch-modules'] = m('fetch-modules', 'Fetch submodules', [
     {
       columns: 1,
+      // [lisp] :value (--verbose --jobs=4) seeds once on first open
       bindings: [
-        { kind: 'argument', key: '-v', description: 'verbose', arg: '--verbose' },
-        { kind: 'command', key: 'g', description: 'fetch modules', command: 'fetch-modules-run' },
+        { kind: 'argument', key: '-v', description: 'verbose', arg: '--verbose', on: true },
+        { kind: 'option', key: '-j', description: 'number of jobs', arg: '--jobs=', value: '4' },
+        { kind: 'command', key: 'm', description: 'fetch modules', command: 'fetch-modules-run' },
       ],
     },
   ]);
 
   // ---- F: pull — magit-pull / merged magit-pull-or-fetch ----
   const PULL_INCOMPATIBLE: Array<[string, string]> = [['--ff-only', '--rebase=*']];
-  const pullArgs: Menu['groups'][number] = {
-    title: env.pullOrFetch ? 'Pull arguments' : 'Arguments',
+  const pullArgs = (merged: boolean): Menu['groups'][number] => ({
+    title: merged ? 'Pull arguments' : 'Arguments',
     columns: 2,
+    // [MAP:transient] independent pools: fetch suffixes never see these
+    pool: merged ? 'pull' : undefined,
     bindings: [
       { kind: 'argument', key: '-f', description: 'Fast-forward only', arg: '--ff-only' },
       { kind: 'option', key: '-r', description: 'Rebase local commits', arg: '--rebase=' },
-      { kind: 'argument', key: '-F', description: 'Force', arg: '-f --force' },
+      { kind: 'argument', key: '-A', description: 'Autostash', arg: '--autostash' },
+      { kind: 'argument', key: '-F', description: 'Force', arg: '--force' },
     ],
-  };
+  });
+  const fetchSuffixes = (extra?: { when?: () => boolean }): Menu['groups'][number]['bindings'] => [
+    { kind: 'command', key: 'f', description: 'remotes', command: 'fetch-all-no-prune', argPool: 'fetch', when: extra?.when },
+    { kind: 'command', key: 'F', description: 'remotes and prune', command: 'fetch-all-prune', argPool: 'fetch', when: extra?.when },
+  ];
+  const fetchGroup2 = (extra?: { when?: () => boolean }): Menu['groups'][number]['bindings'] => [
+    { kind: 'command', key: 'o', description: 'another branch', command: 'fetch-branch', argPool: 'fetch', when: extra?.when },
+    { kind: 'command', key: 's', description: 'explicit refspec', command: 'fetch-refspec', argPool: 'fetch', when: extra?.when },
+    { kind: 'submenu', key: 'm', description: 'submodules', menu: 'fetch-modules', when: extra?.when },
+  ];
   menus['pull'] = env.pullOrFetch
     ? m('pull', 'Pull into ' + (env.currentBranch ?? '') + ' and fetch', [
-        pullArgs,
+        pullArgs(true),
         {
           title: `Pull into ${env.currentBranch ?? '<branch>'} from`,
           columns: 2,
@@ -305,20 +328,13 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
           title: 'Fetch from',
           columns: 2,
           when: () => env.pullOrFetch,
-          bindings: [
-            { kind: 'command', key: 'f', description: 'remotes', command: 'fetch-all' },
-            { kind: 'command', key: 'F', description: 'remotes and prune', command: 'fetch-all-prune' },
-          ],
+          bindings: fetchSuffixes(),
         },
         {
           title: 'Fetch',
           columns: 2,
           when: () => env.pullOrFetch,
-          bindings: [
-            { kind: 'command', key: 'o', description: 'another branch', command: 'fetch-branch' },
-            { kind: 'command', key: 's', description: 'explicit refspec', command: 'fetch-refspec' },
-            { kind: 'submenu', key: 'm', description: 'submodules', menu: 'fetch-modules' },
-          ],
+          bindings: fetchGroup2(),
         },
         {
           title: 'Configure',
@@ -331,7 +347,7 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
         },
       ], { incompatible: PULL_INCOMPATIBLE })
     : m('pull', 'Pull into ' + (env.currentBranch ?? '') + ' from', [
-        pullArgs,
+        pullArgs(false),
         {
           title: `Pull into ${env.currentBranch ?? '<branch>'} from`,
           columns: 2,
@@ -473,16 +489,61 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
   ], { incompatible: [['--ff-only', '--no-ff']] });
 
   // ---- M: remote — magit-remote ----
+  // Variables group shows when a scope remote exists (direct-configure
+  // default t); the six infixes edit remote.<remote>.* configs inline.
+  const remoteVarBindings: Menu['groups'][number]['bindings'] = [
+    { kind: 'command', key: 'u', description: 'set-url (url)', command: 'remote-var', args: ['url'] },
+    { kind: 'command', key: 'U', description: 'fetch refspecs', command: 'remote-var', args: ['fetch'] },
+    { kind: 'command', key: 's', description: 'pushurl', command: 'remote-var', args: ['pushurl'] },
+    { kind: 'command', key: 'S', description: 'push refspec', command: 'remote-var', args: ['push'] },
+    { kind: 'command', key: 'O', description: 'tagOpt', command: 'remote-var-tagopt' },
+    { kind: 'command', key: 'h', description: 'followRemoteHEAD', command: 'remote-var-head' },
+  ];
   menus['remote'] = m('remote', 'Remotes', [
     {
       columns: 1,
+      title: 'Variables',
+      when: () => env.currentRemote !== undefined,
+      bindings: remoteVarBindings,
+    },
+    {
+      columns: 1,
+      title: 'Arguments for add',
       bindings: [
-        { kind: 'argument', key: '-f', description: 'Fetch after add', arg: '-f' },
+        { kind: 'argument', key: '-f', description: 'Fetch after add', arg: '-f', on: true },
+      ],
+    },
+    {
+      columns: 1,
+      bindings: [
         { kind: 'command', key: 'a', description: 'Add', command: 'remote-add' },
         { kind: 'command', key: 'r', description: 'Rename', command: 'remote-rename' },
         { kind: 'command', key: 'k', description: 'Remove', command: 'remote-remove' },
-        { kind: 'command', key: 'C', description: 'Configure', command: 'remote-configure' },
+        { kind: 'command', key: 'C', description: 'Configure...', command: 'remote-configure' },
         { kind: 'command', key: 'p', description: 'Prune stale branches', command: 'remote-prune' },
+        { kind: 'command', key: 'P', description: 'Prune stale refspecs', command: 'remote-prune-refspecs' },
+        { kind: 'command', key: 'z', description: 'Unshallow remote', command: 'remote-unshallow' },
+        { kind: 'submenu', key: 'd', description: 'default branch', menu: 'remote-default' },
+      ],
+    },
+  ]);
+
+  // M C configure scope: the command layer prompts for the remote and
+  // stores it before opening this popup.
+  menus['remote-config-vars'] = m('remote-config-vars', 'Configure remote', [
+    {
+      columns: 1,
+      when: () => true,
+      bindings: remoteVarBindings,
+    },
+  ]);
+
+  menus['remote-default'] = m('remote-default', 'Default branch', [
+    {
+      columns: 1,
+      when: () => env.currentRemote !== undefined,
+      bindings: [
+        { kind: 'command', key: 'u', description: 'Update default branch', command: 'branch-update-default' },
       ],
     },
   ]);
@@ -744,13 +805,25 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
   ]);
 
   // ---- w/W: am/patch ----
+  // [lisp magit-sequence.el]: --3way ships pre-enabled (:value).
   menus['am'] = m('am', 'Apply patches', [
     {
-      columns: 1,
+      columns: 2,
       when: () => !env.amInProgress,
       bindings: [
-        { kind: 'command', key: 'w', description: 'Apply patches (mbox)', command: 'am-apply-patches' },
-        { kind: 'command', key: 'm', description: 'Apply maildir', command: 'am-apply-maildir' },
+        { kind: 'argument', key: '-3', description: 'Fall back on 3way merge', arg: '--3way', on: true },
+        { kind: 'argument', key: '-R', description: 'Reject only failed hunks', arg: '--reject' },
+        { kind: 'option', key: '-p', description: 'Remove leading slashes from paths', arg: '-p' },
+        { kind: 'argument', key: '-c', description: 'Remove text before scissors line', arg: '--scissors' },
+        { kind: 'argument', key: '-k', description: 'Inhibit removal of email cruft', arg: '--keep' },
+        { kind: 'argument', key: '-b', description: 'Limit removal of email cruft', arg: '--keep-non-patch' },
+        { kind: 'argument', key: '-d', description: 'Use author date as committer date', arg: '--committer-date-is-author-date' },
+        { kind: 'argument', key: '-t', description: 'Use current time as author date', arg: '--ignore-date' },
+        { kind: 'option', key: '-S', description: 'Sign using gpg', arg: '--gpg-sign=' },
+        { kind: 'argument', key: '-s', description: 'Add Signed-off-by line', arg: '--signoff' },
+        { kind: 'command', key: 'm', description: 'maildir', command: 'am-apply-maildir' },
+        { kind: 'command', key: 'w', description: 'patches', command: 'am-apply-patches' },
+        { kind: 'submenu', key: 'a', description: 'plain patch', menu: 'patch-apply' },
       ],
     },
     {
@@ -758,26 +831,89 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
       columns: 1,
       when: () => env.amInProgress,
       bindings: [
-        { kind: 'command', key: 'r', description: 'Continue', command: 'am-continue' },
+        { kind: 'command', key: 'w', description: 'Continue', command: 'am-continue' },
         { kind: 'command', key: 's', description: 'Skip', command: 'am-skip' },
         { kind: 'command', key: 'a', description: 'Abort', command: 'am-abort' },
       ],
     },
   ]);
 
+  // ---- W: patch — magit-patch (actions) + dual-mode sub-transients ----
   menus['patch'] = m('patch', 'Create and apply patches', [
     {
       columns: 1,
       bindings: [
-        { kind: 'argument', key: '-r', description: 'Rfc subject prefix', arg: '--rfc' },
-        { kind: 'option', key: '-s', description: 'Subject prefix', arg: '--subject-prefix=' },
-        { kind: 'command', key: 'c', description: 'Create patches', command: 'patch-create' },
+        { kind: 'submenu', key: 'c', description: 'Create patches', menu: 'patch-create' },
+        { kind: 'submenu', key: 'w', description: 'Apply patches', menu: 'am' },
+        { kind: 'submenu', key: 'a', description: 'Apply plain patch', menu: 'patch-apply' },
         { kind: 'command', key: 's', description: 'Save diff as patch', command: 'patch-save' },
-        { kind: 'command', key: 'a', description: 'Apply plain patch', command: 'patch-apply' },
         { kind: 'command', key: 'r', description: 'Request pull', command: 'request-pull' },
       ],
     },
+  ]);
+
+  // [lisp] mail args are level 6, several patch/diff args level 5–7;
+  // surfaced at the default level per the M3 execution ruling.
+  menus['patch-create'] = m('patch-create', 'Create patches', [
+    {
+      title: 'Mail arguments',
+      columns: 1,
+      bindings: [
+        { kind: 'option', key: '-I', description: 'In reply to', arg: '--in-reply-to=' },
+        { kind: 'option', key: '-e', description: 'Thread style (deep|shallow)', arg: '--thread=' },
+        { kind: 'option', key: '-f', description: 'From', arg: '--from=' },
+        { kind: 'option', key: '-t', description: 'To', arg: '--to=' },
+        { kind: 'option', key: '-c', description: 'CC', arg: '--cc=' },
+      ],
+    },
+    {
+      title: 'Patch arguments',
+      columns: 2,
+      bindings: [
+        { kind: 'option', key: '-B', description: 'Insert base commit', arg: '--base=' },
+        { kind: 'option', key: '-v', description: 'Reroll count', arg: '--reroll-count=' },
+        { kind: 'option', key: '-i', description: 'Insert interdiff', arg: '--interdiff=' },
+        { kind: 'option', key: '-d', description: 'Insert range-diff', arg: '--range-diff=' },
+        { kind: 'option', key: '-p', description: 'Subject Prefix', arg: '--subject-prefix=' },
+        { kind: 'argument', key: '-r', description: 'RFC subject prefix', arg: '--rfc' },
+        { kind: 'argument', key: '-l', description: 'Add cover letter', arg: '--cover-letter' },
+        { kind: 'option', key: '-D', description: 'Use branch description', arg: '--cover-from-description=' },
+        { kind: 'option', key: '-n', description: 'Insert commentary from notes', arg: '--notes=' },
+        { kind: 'option', key: '-o', description: 'Output directory', arg: '--output-directory=' },
+      ],
+    },
+    {
+      title: 'Diff arguments',
+      columns: 2,
+      bindings: [
+        { kind: 'option', key: '-U', description: 'Context lines', arg: '-U' },
+        { kind: 'argument', key: '-M', description: 'Detect renames', arg: '-M' },
+        { kind: 'argument', key: '-C', description: 'Detect copies', arg: '-C' },
+        { kind: 'option', key: '-a', description: 'Diff algorithm', arg: '--diff-algorithm=' },
+        { kind: 'argument', key: '-b', description: 'Ignore whitespace changes', arg: '--ignore-space-change' },
+        { kind: 'argument', key: '-w', description: 'Ignore all whitespace', arg: '--ignore-all-space' },
+      ],
+    },
+    {
+      title: 'Action',
+      columns: 1,
+      bindings: [
+        { kind: 'command', key: 'c', description: 'Create patches', command: 'patch-create-run' },
+      ],
+    },
   ], { incompatible: [['--subject-prefix=*', '--rfc']] });
+
+  menus['patch-apply'] = m('patch-apply', 'Apply plain patch', [
+    {
+      columns: 1,
+      bindings: [
+        { kind: 'argument', key: '-i', description: 'Also apply to index', arg: '--index' },
+        { kind: 'argument', key: '-c', description: 'Only apply to index', arg: '--cached' },
+        { kind: 'argument', key: '-3', description: 'Fall back on 3way merge', arg: '--3way' },
+        { kind: 'command', key: 'a', description: 'Apply patch', command: 'patch-apply-run' },
+      ],
+    },
+  ]);
 
   // ---- o/O: submodule/subtree ----
   menus['submodule'] = m('submodule', 'Submodules', [

@@ -7,10 +7,14 @@
 // sets persist per popup across invocations (buffer-variable analog).
 
 export type Binding =
-  | { kind: 'command'; key: string; description: string; command: string; args?: string[]; level?: number; when?: () => boolean }
+  | { kind: 'command'; key: string; description: string; command: string; args?: string[]; level?: number; when?: () => boolean;
+      /** Named argument pool this command consumes ([MAP:transient] independent pools). */
+      argPool?: string }
   | { kind: 'submenu'; key: string; description: string; menu: string; level?: number; when?: () => boolean }
   | { kind: 'argument'; key: string; description: string; arg: string; on?: boolean; level?: number; when?: () => boolean }
-  | { kind: 'option'; key: string; description: string; arg: string; level?: number; when?: () => boolean }
+  | { kind: 'option'; key: string; description: string; arg: string; level?: number; when?: () => boolean;
+      /** Seeded initial value (:value analog, e.g. fetch-modules --jobs=4). */
+      value?: string }
   | { kind: 'variable'; key: string; description: string; variable: string; level?: number; when?: () => boolean };
 
 export interface MenuGroup {
@@ -19,6 +23,8 @@ export interface MenuGroup {
   bindings: Binding[];
   /** Group hidden entirely when the predicate returns false. */
   when?: () => boolean;
+  /** Argument pool its argument/option bindings toggle into. */
+  pool?: string;
 }
 
 export interface Menu {
@@ -63,9 +69,9 @@ function argMatches(pattern: string, arg: string): boolean {
 
 export class TransientEngine {
   private stack: Menu[] = [];
-  /** Persisted argument sets keyed by popup name (survive close()). */
+  /** Persisted argument sets keyed by popup name (+pool) (survive close()). */
   private savedArgs = new Map<string, Map<string, boolean>>();
-  /** Persisted value options keyed by popup then arg prefix. */
+  /** Persisted value options keyed by popup name (+pool) then arg prefix. */
   private savedOptions = new Map<string, Map<string, string>>();
   active = false;
   statusMessage = '';
@@ -83,9 +89,21 @@ export class TransientEngine {
   get current(): Menu | undefined { return this.stack[this.stack.length - 1]; }
   get currentName(): string | undefined { return this.current?.name; }
 
-  private savedFor(menu: Menu): Map<string, boolean> {
-    let m = this.savedArgs.get(menu.name);
-    if (!m) { m = new Map(); this.savedArgs.set(menu.name, m); }
+  private savedKey(name: string, pool: string): string {
+    return pool ? `${name}::${pool}` : name;
+  }
+
+  private savedFor(name: string, pool = ''): Map<string, boolean> {
+    const key = this.savedKey(name, pool);
+    let m = this.savedArgs.get(key);
+    if (!m) { m = new Map(); this.savedArgs.set(key, m); }
+    return m;
+  }
+
+  private optionsFor(name: string, pool = ''): Map<string, string> {
+    const key = this.savedKey(name, pool);
+    let m = this.savedOptions.get(key);
+    if (!m) { m = new Map(); this.savedOptions.set(key, m); }
     return m;
   }
 
@@ -96,11 +114,16 @@ export class TransientEngine {
     if (!menu) { this.statusMessage = `no such menu: ${name}`; return; }
     this.stack = [menu];
     this.active = true;
-    // seed default-on arguments once (:value analog, e.g. commit -v)
-    const saved = this.savedFor(menu);
+    // seed default-on arguments and pre-filled options once (:value analog)
     for (const g of menu.groups) {
+      const pool = g.pool ?? '';
       for (const b of g.bindings) {
-        if (b.kind === 'argument' && b.on && !saved.has(b.arg)) saved.set(b.arg, true);
+        if (b.kind === 'argument' && b.on && !this.savedFor(menu.name, pool).has(b.arg)) {
+          this.savedFor(menu.name, pool).set(b.arg, true);
+        }
+        if (b.kind === 'option' && b.value !== undefined && !this.optionsFor(menu.name, pool).has(b.arg)) {
+          this.optionsFor(menu.name, pool).set(b.arg, b.value);
+        }
       }
     }
   }
@@ -109,8 +132,9 @@ export class TransientEngine {
   openSeeded(name: string, seedArgs: string[]): void {
     this.open(name);
     if (!this.current) return;
-    const saved = this.savedFor(this.current);
     for (const g of this.current.groups) {
+      const pool = g.pool ?? '';
+      const saved = this.savedFor(this.current.name, pool);
       for (const b of g.bindings) {
         if (b.kind === 'argument') saved.set(b.arg, seedArgs.includes(b.arg));
       }
@@ -127,17 +151,22 @@ export class TransientEngine {
   get args(): string[] {
     const menu = this.current;
     if (!menu) return [];
+    return this.menuArgs(menu, '');
+  }
+
+  /** Args of one argument pool of a menu (booleans + filled options). */
+  private menuArgs(menu: Menu, pool: string): string[] {
     const out: string[] = [];
-    for (const [arg, on] of this.savedFor(menu)) if (on) out.push(arg);
-    for (const [prefix, value] of this.savedOptions.get(menu.name) ?? []) out.push(`${prefix}${value}`);
+    for (const [arg, on] of this.savedFor(menu.name, pool)) if (on) out.push(arg);
+    for (const [prefix, value] of this.optionsFor(menu.name, pool)) out.push(`${prefix}${value}`);
     return out;
   }
 
   /** Args of an arbitrary popup (for seeding readers). */
   argsOf(menuName: string): string[] {
     const out: string[] = [];
-    for (const [arg, on] of this.savedArgs.get(menuName) ?? []) if (on) out.push(arg);
-    for (const [prefix, value] of this.savedOptions.get(menuName) ?? []) out.push(`${prefix}${value}`);
+    for (const [arg, on] of this.savedFor(menuName)) if (on) out.push(arg);
+    for (const [prefix, value] of this.optionsFor(menuName)) out.push(`${prefix}${value}`);
     return out;
   }
 
@@ -150,8 +179,9 @@ export class TransientEngine {
       const combo = this.pendingArg + id;
       this.pendingArg = '';
       for (const g of menu.groups) {
+        if (g.when && !g.when()) continue;
         for (const b of g.bindings) {
-          if (b.kind === 'argument' && b.key === combo && visibleBinding(b, menu.level ?? DEFAULT_LEVEL)) {
+          if ((b.kind === 'argument' || b.kind === 'option') && b.key === combo && visibleBinding(b, menu.level ?? DEFAULT_LEVEL)) {
             await this.handleKey(combo);
             return;
           }
@@ -160,7 +190,8 @@ export class TransientEngine {
       this.statusMessage = `no argument ${combo}`;
       return;
     }
-    if (id === '-' && menu.groups.some(g => g.bindings.some(b => b.kind === 'argument' && b.key.startsWith('--') === false && b.key.length === 2))) {
+    if (id === '-' && menu.groups.some(g => g.bindings.some(b =>
+      (b.kind === 'argument' || b.kind === 'option') && !b.key.startsWith('--') && b.key.length === 2))) {
       this.pendingArg = '-';
       return;
     }
@@ -171,7 +202,7 @@ export class TransientEngine {
         if (b.key !== id || !visibleBinding(b, level)) continue;
         switch (b.kind) {
           case 'command':
-            await this.runCommand(b.command, b.args ?? []);
+            await this.runCommand(b.command, b.args ?? [], b.argPool);
             return;
           case 'submenu': {
             const sub = this.resolveMenus()[b.menu];
@@ -180,20 +211,18 @@ export class TransientEngine {
             return;
           }
           case 'argument': {
-            const saved = this.savedFor(menu);
+            const saved = this.savedFor(menu.name, g.pool ?? '');
             const on = !saved.get(b.arg);
-            this.applyIncompatibles(menu, b.arg, on);
+            this.applyIncompatibles(menu, b.arg, on, g.pool ?? '');
             saved.set(b.arg, on);
             this.statusMessage = on ? `[on] ${b.arg}` : `[off] ${b.arg}`;
             return;
           }
           case 'option': {
-            const value = await this.hooks.readInput(b.description, this.savedOptions.get(menu.name)?.get(b.arg));
+            const value = await this.hooks.readInput(b.description, this.optionsFor(menu.name, g.pool ?? '').get(b.arg));
             if (value === '') { this.statusMessage = `[cleared] ${b.arg}`; return; }
-            let opts = this.savedOptions.get(menu.name);
-            if (!opts) { opts = new Map(); this.savedOptions.set(menu.name, opts); }
-            opts.set(b.arg, value);
-            this.applyIncompatibles(menu, b.arg, true);
+            this.optionsFor(menu.name, g.pool ?? '').set(b.arg, value);
+            this.applyIncompatibles(menu, b.arg, true, g.pool ?? '');
             this.statusMessage = `[${b.arg}${value}]`;
             return;
           }
@@ -208,9 +237,9 @@ export class TransientEngine {
   }
 
   /** Enforce :incompatible mutual exclusion on argument toggles. */
-  private applyIncompatibles(menu: Menu, arg: string, turningOn: boolean): void {
+  private applyIncompatibles(menu: Menu, arg: string, turningOn: boolean, pool = ''): void {
     if (!turningOn || !menu.incompatible) return;
-    const saved = this.savedFor(menu);
+    const saved = this.savedFor(menu.name, pool);
     for (const [a, b] of menu.incompatible) {
       if (argMatches(a, arg)) {
         for (const other of saved.keys()) {
@@ -224,8 +253,9 @@ export class TransientEngine {
     }
   }
 
-  private async runCommand(command: string, args: string[]): Promise<void> {
-    const allArgs = [...this.args, ...args];
+  private async runCommand(command: string, args: string[], argPool?: string): Promise<void> {
+    const menu = this.current!;
+    const allArgs = [...this.menuArgs(menu, argPool ?? ''), ...args];
     this.close();
     try {
       await this.hooks.execute(command, allArgs);
@@ -280,7 +310,7 @@ export class TransientEngine {
 
   private describeBinding(b: Binding): string {
     if (b.kind !== 'option') return b.description;
-    const v = this.savedOptions.get(this.current!.name)?.get(b.arg);
+    const v = this.optionsFor(this.current!.name).get(b.arg);
     return v ? `${b.description} [${v}]` : b.description;
   }
 }

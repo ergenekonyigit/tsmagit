@@ -30,11 +30,13 @@ describe('E2E: remotes', () => {
     const app = new TuiApp(root);
     await app.refresh();
 
-    // add remote
+    // add remote (ask-if-unset pushDefault question answered yes)
     let answers = ['origin', bare];
     (app as unknown as { prompt: () => Promise<string> }).prompt = async () => answers.shift()!;
+    (app as unknown as { confirm: () => Promise<boolean> }).confirm = async () => true;
     await app.execCommand('remote-add', []);
     expect(g('remote')).toContain('origin');
+    expect(g('config remote.pushDefault')).toContain('origin');
 
     // push -u origin master (mock the remote picker)
     (app as unknown as { pickRemote: () => Promise<string | undefined> }).pickRemote = async () => 'origin';

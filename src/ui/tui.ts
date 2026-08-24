@@ -25,6 +25,8 @@ import {
 import { runCommit, extendCommit, instantFixup, instantSquash, squashPickArgs } from '../commands/commit';
 import * as branchCmds from '../commands/branch';
 import * as seqCmds from '../commands/sequence';
+import * as remoteNet from '../git/remote';
+import * as patchOps from '../git/patches';
 import { resolveEditorCommand, runEditorOnFile, editorBinaryExists, EDITOR_HINT } from '../git/editor';
 import { snapshotStash, applyStashLadder, stashIndexOnly, stashWorktreeOnly, mergeInProgress as stashMergeGuard, unmergedFiles } from '../git/stash';
 import { computeRebaseRelations, RelationEntry, SequenceFace } from '../git/rebaseInfo';
@@ -111,6 +113,10 @@ export class TuiApp {
   repoSortAscending = true;
   /** Foreign (non-hub) status views cache keyed by repo root. */
   private foreignRepoCache = new Map<string, import('../git/models').MagitRepository>();
+  /** Scope remote for the M C configure popup variables. */
+  private remoteConfigureScope?: string;
+  /** Pending C-x prefix state for C-x C-w (save diff as patch). */
+  private pendingCx = false;
 
   constructor(public repoRoot: string, /** Directory the app was launched from; `! p`/`! S` run here. */
               private startCwd: string = process.cwd()) {
@@ -243,11 +249,11 @@ export class TuiApp {
   transientEnv(): TransientEnv {
     return {
       currentBranch: this.repo?.HEAD?.name,
-      currentRemote: this.repo?.remotes[0]?.name,
+      currentRemote: this.repo ? remoteNet.getCurrentRemote(this.ctx) : undefined,
       mergeInProgress: !!this.repo?.mergeInProgress,
       rebaseInProgress: !!this.repo?.rebaseInProgress,
       sequencerInProgress: !!(this.repo?.cherryPickingState || this.repo?.revertingState),
-      amInProgress: false,
+      amInProgress: !!this.repo?.amState,
       bisectInProgress: !!this.repo?.bisectState,
       pullOrFetch: this.ctx.config('tsmagit.pull-or-fetch') === 't',
     };
@@ -685,7 +691,11 @@ export class TuiApp {
       case 'X': this.transient.open('reset'); return;
       case 'x': return this.resetQuickly(cus > 0);
       case 't': this.transient.open('tag'); return;
-      case 'M': this.transient.open('remote'); return;
+      case 'M':
+        // fresh scope per open; M C stores an override until next open
+        this.remoteConfigureScope = undefined;
+        this.transient.open('remote');
+        return;
       case 'l': this.transient.open('log'); return;
       case 'd': this.transient.open('diff'); return;
       case 'i': this.transient.open('ignore'); return;
@@ -709,6 +719,10 @@ export class TuiApp {
     if (this.pendingCc) return true;
     if (id === 'C-c' && ['log', 'log-select', 'diff', 'revision', 'status'].includes(mode)) {
       // only claim C-c where a two-step binding can follow
+      return true;
+    }
+    if ((mode === 'diff' || mode === 'revision') && (id === 'C-x' || this.pendingCx)) {
+      // only claim C-x where C-x C-w (save as patch) can follow
       return true;
     }
     switch (mode) {
@@ -737,6 +751,21 @@ export class TuiApp {
   private handleModeKey(id: string, cus: number): void {
     const buf = this.buffer;
     const mode = buf.mode.name;
+
+    // two-step C-x C-w sequence: save diff as patch (magit-patch-save)
+    if (this.pendingCx) {
+      this.pendingCx = false;
+      if (id === 'C-w' && (mode === 'diff' || mode === 'revision')) {
+        void this.patchSaveFromDiffBuffer(true);
+        return;
+      }
+      return; // consumed, unbound
+    }
+    if ((mode === 'diff' || mode === 'revision') && id === 'C-x') {
+      this.pendingCx = true;
+      this.draw();
+      return;
+    }
 
     // two-step C-c <key> sequences (buffer-level)
     if (this.pendingCc) {
@@ -998,10 +1027,10 @@ export class TuiApp {
 
   private pendingPromptResolve?: (v: string) => void;
 
-  prompt(text: string, _default?: string): Promise<string> {
+  prompt(text: string, defaultValue?: string): Promise<string> {
     return new Promise(resolve => {
       this.pendingPromptResolve = v => resolve(v);
-      this.overlay = { kind: 'prompt', prompt: text, buffer: '' };
+      this.overlay = { kind: 'prompt', prompt: text, buffer: defaultValue ?? '' };
     });
   }
 
@@ -1487,27 +1516,65 @@ export class TuiApp {
         return;
       }
       case 'branch-update-default': {
-        const r = await this.pickRemote('Update default branch of remote');
-        if (r) await this.run(() => ctx.runChecked(['remote', 'set-head', r, '--auto']), `Updated HEAD of ${r}`);
+        // [lisp] magit-update-default-branch: compare the local default
+        // branch with the freshly queried remote HEAD, then repoint.
+        const local = remoteNet.getDefaultBranch(ctx);
+        if (!local) { this.statusMessage = 'Cannot determine primary remote'; this.draw(); return; }
+        const updated = remoteNet.getDefaultBranch(ctx, true);
+        if (!updated) { this.statusMessage = 'Cannot determine new default branch'; this.draw(); return; }
+        let oldname = local.branch;
+        const newname = updated.branch!;
+        if (oldname === newname) {
+          const ans = await this.prompt(
+            `Name of default branch is still \`${newname}', but the upstreams of some local branches might need updating.\nName of upstream branches to replace with \`${newname}': `);
+          if (!ans) return;
+          await this.run(() => remoteNet.setDefaultBranch(ctx, newname, ans!), 'Updated default branch');
+          return;
+        }
+        if (!oldname) {
+          oldname = await this.pickBranch(`Name of old default branch to be renamed to \`${newname}'`);
+          if (!oldname) return;
+        }
+        const ok = await this.confirm(`Default branch changed from \`${oldname}' to \`${newname}' on ${updated.remote}.  Do the same locally?`);
+        if (!ok) { this.statusMessage = 'Abort'; this.draw(); return; }
+        await this.run(() => remoteNet.setDefaultBranch(ctx, newname, oldname!), 'Updated default branch');
         return;
       }
 
       // remote family
       case 'remote-add': {
         const name = await this.prompt('Remote name');
-        const url = name ? await this.prompt('URL') : '';
-        if (name && url) await this.runStreaming('git', ['remote', 'add', ...argStr, name, url]);
+        if (!name) return;
+        // [lisp] initial url derives from origin's url (org segment swap)
+        const origin = ctx.config('remote.origin.url');
+        let suggested: string | undefined;
+        if (origin) {
+          const i = origin.lastIndexOf('/');
+          const h = i > 0 ? origin.lastIndexOf('/', i - 1) : -1;
+          if (i > 0 && h >= 0) suggested = origin.slice(0, h + 1) + name + origin.slice(i);
+        }
+        const url = await this.prompt('Remote url', suggested);
+        if (!url) return;
+        await this.remoteAddWithPushDefault(name, url, argStr);
         return;
       }
       case 'remote-remove': {
-        const r = await this.pickRemote('Remove remote');
-        if (r) await this.runStreaming('git', ['remote', 'remove', r]);
+        const r = await this.pickRemote('Delete remote');
+        if (r) {
+          await this.runStreaming('git', ['remote', 'remove', r]);
+          remoteNet.cleanupPushVariables(ctx, r);
+          await this.refresh();
+        }
         return;
       }
       case 'remote-rename': {
         const r = await this.pickRemote('Rename remote');
-        const n = r ? await this.prompt('New name') : '';
-        if (r && n) await this.runStreaming('git', ['remote', 'rename', r, n]);
+        const n = r ? await this.prompt(`Rename ${r} to`) : '';
+        if (r && n && r !== n) {
+          await this.runStreaming('git', ['remote', 'rename', r, n]);
+          remoteNet.cleanupPushVariables(ctx, r, n);
+          await this.refresh();
+        }
         return;
       }
       case 'remote-set-url': {
@@ -1517,80 +1584,261 @@ export class TuiApp {
         return;
       }
       case 'remote-prune': {
-        const r = await this.pickRemote('Prune remote');
+        const r = await this.pickRemote('Prune stale branches of remote');
         if (r) await this.runStreaming('git', ['remote', 'prune', r]);
+        return;
+      }
+      case 'remote-prune-refspecs':
+        await this.remotePruneRefspecs();
+        return;
+      case 'remote-unshallow':
+        await this.remoteUnshallow(argStr);
+        return;
+      case 'remote-configure': {
+        // C-u always prompts; otherwise reuse the current remote [lisp]
+        let scope: string | undefined;
+        if (!(this.lastCus > 0)) scope = remoteNet.getCurrentRemote(ctx);
+        if (!scope) scope = await this.pickRemote('Configure remote');
+        if (!scope) return;
+        this.remoteConfigureScope = scope;
+        this.transient.open('remote-config-vars');
+        return;
+      }
+      // Remote Git Variables infixes ([lisp] magit-remote.<remote>.*)
+      case 'remote-var': {
+        const which = args[0] ?? '';
+        const scope = await this.resolveRemoteVarScope(which);
+        if (!scope) return;
+        const variable = `remote.${scope}.${which}`;
+        const isUrls = which === 'url' || which === 'pushurl';
+        const prev = remoteNet.getConfigAll(ctx, variable);
+        const input = await this.prompt(`Set ${variable} to`, prev.join(', '));
+        if (input === '') {
+          // emptied input unsets every value ([lisp] infix-set nil)
+          if (isUrls) await this.applyRemoteUrlValues(scope, which === 'pushurl', prev, []);
+          else remoteNet.setConfigAll(ctx, [], variable);
+          this.statusMessage = `Unset ${variable}`;
+          this.remoteConfigureScope = undefined;
+          await this.refresh();
+          this.draw();
+          return;
+        }
+        if (isUrls) {
+          await this.applyRemoteUrlValues(scope, which === 'pushurl', prev, input.split(/,\s*/).map(s => s.trim()).filter(Boolean));
+        } else {
+          const values = input.split(/,\s*/).map(s => s.trim()).filter(Boolean);
+          remoteNet.setConfigAll(ctx, values, variable);
+          this.statusMessage = values.length ? `${variable} = ${values.join(', ')}` : `Unset ${variable}`;
+        }
+        this.remoteConfigureScope = undefined;
+        await this.refresh();
+        this.draw();
+        return;
+      }
+      case 'remote-var-tagopt': {
+        const scope = await this.resolveRemoteVarScope('tagOpt');
+        if (!scope) return;
+        // choices cycle: --no-tags -> --tags -> unset -> --no-tags
+        const choices = ['--no-tags', '--tags'];
+        const variable = `remote.${scope}.tagOpt`;
+        const cur = ctx.config(variable);
+        const idx = cur ? choices.indexOf(cur) : -1;
+        const next = choices[idx + 1];
+        if (next) { ctx.setConfig(variable, next); this.statusMessage = `${variable} = ${next}`; }
+        else { ctx.run(['config', '--unset', variable]); this.statusMessage = `Unset ${variable}`; }
+        this.remoteConfigureScope = undefined;
+        await this.refresh();
+        this.draw();
+        return;
+      }
+      case 'remote-var-head': {
+        const scope = await this.resolveRemoteVarScope('followRemoteHEAD');
+        if (!scope) return;
+        const choices = ['create', 'always', 'warn'];
+        const variable = `remote.${scope}.followRemoteHEAD`;
+        const cur = ctx.config(variable);
+        const idx = cur ? choices.indexOf(cur) : -1;
+        const next = choices[idx + 1];
+        if (next) { ctx.setConfig(variable, next); this.statusMessage = `${variable} = ${next}`; }
+        else { ctx.run(['config', '--unset', variable]); this.statusMessage = `Unset ${variable}`; }
+        this.remoteConfigureScope = undefined;
+        await this.refresh();
+        this.draw();
         return;
       }
 
       // fetch family ([MAP:process] streaming)
       case 'fetch-pushremote': {
-        const remote = this.pushRemoteName();
-        if (!remote) { this.statusMessage = 'No push-remote configured'; return; }
+        // C-u or unusable push-remote ⇒ configure first [lisp]
+        let remote = remoteNet.getPushRemote(ctx, this.repo.HEAD?.name);
+        if (!remote || !remoteNet.listRemotes(ctx).includes(remote) || this.lastCus > 0) {
+          const varName = remoteNet.pushRemoteVariable(this.repo.HEAD?.name);
+          remote = await this.pickRemote(`Set ${varName} and fetch from there`);
+          if (!remote) return;
+          ctx.setConfig(varName, remote);
+        }
         await this.runStreaming('git', ['fetch', ...argStr, remote]);
         return;
       }
       case 'fetch-upstream': {
-        const u = this.repo.HEAD?.upstream?.remote;
-        if (!u) { this.statusMessage = 'No upstream configured'; return; }
-        await this.runStreaming('git', ['fetch', ...argStr, u]);
+        // fallback chain via magit-get-current-remote t [lisp]
+        const remote = remoteNet.getCurrentRemote(ctx, { allowUnnamed: false });
+        if (!remote) {
+          this.statusMessage = 'The "current" remote could not be determined';
+          this.draw();
+          return;
+        }
+        await this.runStreaming('git', ['fetch', ...argStr, remote]);
         return;
       }
       case 'fetch-other': {
-        const r = await this.pickRemote('Fetch from');
+        const r = await this.pickRemote('Fetch remote');
         if (r) await this.runStreaming('git', ['fetch', ...argStr, r]);
         return;
       }
       case 'fetch-all': await this.runStreaming('git', ['fetch', ...argStr, '--all']); return;
       case 'fetch-all-prune': await this.runStreaming('git', ['remote', 'update', '--prune']); return;
+      case 'fetch-all-no-prune': await this.runStreaming('git', ['remote', 'update']); return;
       case 'fetch-branch': {
-        const remote = await this.pickRemote('From remote');
-        const br = remote ? await this.prompt('Branch on remote') : '';
+        const remote = await this.pickRemote('Fetch from remote or url');
+        const br = remote ? await this.prompt('Fetch branch') : '';
         if (remote && br) await this.runStreaming('git', ['fetch', ...argStr, remote, br]);
         return;
       }
       case 'fetch-refspec': {
-        const remote = await this.pickRemote('Remote');
-        const spec = remote ? await this.prompt('Refspec') : '';
+        const remote = await this.pickRemote('Fetch from remote or url');
+        const spec = remote ? await this.prompt('Fetch using refspec') : '';
         if (remote && spec) await this.runStreaming('git', ['fetch', ...argStr, remote, spec]);
         return;
       }
       case 'fetch-modules': this.transient.open('fetch-modules'); return;
-      case 'fetch-modules-run':
-        await this.runStreaming('git', ['submodule', 'foreach', '--recursive', 'git', 'fetch']);
+      case 'fetch-modules-run': {
+        // git fetch --recurse-submodules (super-repo included); the
+        // --verbose/--jobs defaults are seeded by the popup [lisp]
+        await this.runStreaming('git', ['fetch', '--recurse-submodules', ...argStr]);
+        // Tried anyway; a future Git release may fix this defect [lisp]
+        if (remoteNet.listRemotes(ctx).length === 0) {
+          this.statusMessage = 'Cannot fetch modules if super-repository has no remotes';
+          this.draw();
+        }
         return;
+      }
 
-      // pull family
+      // pull family — git runs through the editor session ([MAP:editor])
       case 'pull-upstream': {
-        const u = this.repo.HEAD?.upstream;
-        if (!u) { this.statusMessage = 'No upstream configured'; return; }
-        await this.runStreaming('git', ['pull', ...argStr, u.remote, u.name]);
+        const br = this.repo.HEAD?.name;
+        if (!br) { this.statusMessage = 'No branch is checked out'; this.draw(); return; }
+        let cfgRemote = ctx.config(`branch.${br}.remote`);
+        let cfgMerge = ctx.config(`branch.${br}.merge`);
+        const usable = remoteNet.getUpstreamBranch(ctx, br)
+          || remoteNet.unnamedUpstreamP(cfgRemote, cfgMerge);
+        if (this.lastCus > 0 || !usable) {
+          // C-u or missing/invalid upstream ⇒ read + set, then pull there
+          const up = await this.pickRef(`Set upstream of ${br} and pull from there`, false, false, true);
+          if (!up) return;
+          ctx.runChecked(['branch', '--set-upstream-to', up, br]);
+          cfgRemote = ctx.config(`branch.${br}.remote`);
+          cfgMerge = ctx.config(`branch.${br}.merge`);
+        }
+        if (!cfgRemote || !cfgMerge) { this.statusMessage = 'No upstream configured'; this.draw(); return; }
+        await this.suspendAndRun(() => this.runGitWithEditor(['pull', ...argStr, cfgRemote!, cfgMerge!]));
         return;
       }
       case 'pull-pushremote': {
-        const remote = this.pushRemoteName();
         const br = this.repo.HEAD?.name;
-        if (remote && br) await this.runStreaming('git', ['pull', ...argStr, remote, br]);
-        else this.statusMessage = 'No push-remote configured';
+        if (!br) { this.statusMessage = 'No branch is checked out'; this.draw(); return; }
+        let remote = remoteNet.getPushRemote(ctx, br);
+        if (!remote || !remoteNet.listRemotes(ctx).includes(remote) || this.lastCus > 0) {
+          const varName = remoteNet.pushRemoteVariable(br);
+          remote = await this.pickRemote(`Set ${varName} and pull from there`);
+          if (!remote) return;
+          ctx.setConfig(varName, remote);
+        }
+        await this.suspendAndRun(() => this.runGitWithEditor(['pull', ...argStr, remote!, br]));
         return;
       }
       case 'pull-other': {
-        const where = await this.pickRef('Pull from');
-        if (where) await this.runStreaming('git', ['pull', ...argStr, where]);
+        const src = await this.pickRef('Pull', false, true);
+        if (!src) return;
+        // magit-get-tracked port: split REMOTE/BRANCH
+        const i = src.indexOf('/');
+        const remoteName = i > 0 ? src.slice(0, i) : '';
+        const branchName = i > 0 ? src.slice(i + 1) : '';
+        if (!remoteName || !remoteNet.listRemotes(ctx).includes(remoteName)) {
+          this.statusMessage = `${src} is not a remote branch`;
+          this.draw();
+          return;
+        }
+        await this.suspendAndRun(() => this.runGitWithEditor(['pull', ...argStr, remoteName, branchName]));
         return;
       }
 
       // push family
       case 'push-upstream': {
-        const u = this.repo.HEAD?.upstream;
-        if (!u) { this.statusMessage = 'No upstream configured'; return; }
-        await this.runStreaming('git', ['push', ...argStr, u.remote, `refs/heads/${this.repo.HEAD!.name}`]);
+        const br = this.repo.HEAD?.name;
+        if (!br) { this.statusMessage = 'No branch is checked out'; this.draw(); return; }
+        let cfgRemote = ctx.config(`branch.${br}.remote`);
+        let cfgMerge = ctx.config(`branch.${br}.merge`);
+        const usable = remoteNet.getUpstreamBranch(ctx, br)
+          || remoteNet.unnamedUpstreamP(cfgRemote, cfgMerge)
+          || remoteNet.validUpstreamP(ctx, cfgRemote, cfgMerge);
+        const wargs = ['push', '-v', ...argStr];
+        if (this.lastCus > 0 || !usable) {
+          // candidates: REMOTE/B ∪ existing remote-tracking branches [lisp]
+          const candidates = [
+            ...remoteNet.listRemotes(ctx).map(r => `${r}/${br}`),
+            ...ctx.run(['for-each-ref', '--format=%(refname:short)', 'refs/remotes']).stdout.split('\n').map(s => s.trim())
+              .filter(Boolean).filter(s => !s.endsWith('/HEAD')),
+          ];
+          const upstream = await this.pickFrom([...new Set(candidates)], `Set upstream of ${br} and push there`) ?? undefined;
+          if (!upstream) return;
+          const si = upstream.indexOf('/');
+          const head = si > 0 ? upstream.slice(0, si) : '';
+          const tail = si > 0 ? upstream.slice(si + 1) : '';
+          const remotes = remoteNet.listRemotes(ctx);
+          if (head && remotes.includes(head)) {
+            cfgRemote = head;
+            // tracked branch keeps its raw ref; otherwise assume refs/heads/
+            const full = ctx.run(['rev-parse', '--symbolic-full-name', `refs/remotes/${upstream}`]);
+            cfgMerge = full.code === 0 && full.stdout.trim().startsWith('refs/')
+              ? full.stdout.trim()
+              : `refs/heads/${tail}`;
+          } else {
+            cfgRemote = remoteNet.getCurrentRemote(ctx) ?? 'origin';
+            cfgMerge = upstream.startsWith('refs/') ? upstream : `refs/heads/${upstream}`;
+          }
+          ctx.setConfig(`branch.${br}.remote`, cfgRemote);
+          ctx.setConfig(`branch.${br}.merge`, cfgMerge);
+          const ok = await this.gatedConfirm({
+            action: 'set-and-push',
+            prompt: `Really use "${upstream}" as upstream and push "${br}" there`,
+          });
+          if (!ok) return;
+          wargs.push('--set-upstream');
+        }
+        if (!cfgRemote || !cfgMerge) { this.statusMessage = 'No upstream configured'; this.draw(); return; }
+        // raw B:MERGE refspec (works for unnamed/url upstreams too)
+        wargs.push(cfgRemote, `${br}:${cfgMerge}`);
+        await this.runStreaming('git', wargs);
         return;
       }
       case 'push-pushremote': {
-        const remote = this.pushRemoteName();
         const br = this.repo.HEAD?.name;
-        if (remote && br) await this.runStreaming('git', ['push', ...argStr, remote, br]);
-        else this.statusMessage = 'No push-remote configured';
+        if (!br) { this.statusMessage = 'No branch is checked out'; this.draw(); return; }
+        let remote = remoteNet.getPushRemote(ctx, br);
+        if (!remote || !remoteNet.listRemotes(ctx).includes(remote) || this.lastCus > 0) {
+          const varName = remoteNet.pushRemoteVariable(br);
+          remote = (await this.pickRemote(`Set ${varName} and push there`)) ?? undefined;
+          if (!remote) return;
+          ctx.setConfig(varName, remote);
+          const ok = await this.gatedConfirm({
+            action: 'set-and-push',
+            prompt: `Really use "${remote}" as push-remote and push "${br}" there`,
+          });
+          if (!ok) return;
+        }
+        // fully qualified on both sides ([lisp] #3847/#3872)
+        await this.runStreaming('git', ['push', '-v', ...argStr, remote!, `refs/heads/${br}:refs/heads/${br}`]);
         return;
       }
       case 'push-other': {
@@ -1622,11 +1870,22 @@ export class TuiApp {
         if (remote && specs) await this.runStreaming('git', ['push', ...argStr, remote, ...specs.split(',').map(x => x.trim())]);
         return;
       }
-      case 'push-matching': await this.runStreaming('git', ['push', ...argStr, '--matching']); return;
-      case 'push-tags': await this.runStreaming('git', ['push', ...argStr, '--tags']); return;
+      case 'push-matching': {
+        // single remote is used silently, else prompted [lisp]
+        const target = await this.silentOrPickedRemote('Push matching branches to');
+        if (target) await this.runStreaming('git', ['push', '-v', ...argStr, target, ':']);
+        return;
+      }
+      case 'push-tags': {
+        const target = await this.silentOrPickedRemote('Push tags to remote');
+        if (target) await this.runStreaming('git', ['push', '-v', ...argStr, target, '--tags']);
+        return;
+      }
       case 'push-tag': {
         const tag = await this.pickTag('Push tag');
-        if (tag) await this.runStreaming('git', ['push', ...argStr, 'origin', `refs/tags/${tag}`]);
+        if (!tag) return;
+        const target = await this.silentOrPickedRemote(`Push ${tag} to remote`);
+        if (target) await this.runStreaming('git', ['push', '-v', ...argStr, target, tag]);
         return;
       }
 
@@ -2444,11 +2703,116 @@ export class TuiApp {
       case 'submodule-register': case 'submodule-populate': case 'submodule-update': case 'submodule-sync':
       case 'submodule-depopulate': case 'submodule-remove': case 'subtree-add': case 'subtree-add-commit':
       case 'subtree-merge': case 'subtree-pull': case 'subtree-push': case 'subtree-split':
-      case 'am-apply-patches': case 'am-apply-maildir': case 'am-continue': case 'am-skip': case 'am-abort':
-      case 'patch-create': case 'patch-save': case 'patch-apply': case 'request-pull':
-      case 'remote-configure':
-        this.statusMessage = `command not implemented yet: ${cmd}`;
+      // ---- Plain Patches (W) ----
+      case 'patch-create':
+        // dual-mode: first invoke opens the transient, c runs [lisp]
+        this.transient.open('patch-create');
         return;
+      case 'patch-create-run': {
+        let range: string | undefined;
+        const regionRevs = this.commitsInRegion();
+        if (regionRevs?.length) {
+          range = patchOps.patchRange(regionRevs);
+        } else {
+          const inp = await this.prompt('Create patches for range or commit');
+          if (!inp) { this.transient.open('patch-create'); return; }
+          range = patchOps.patchRange([inp]);
+        }
+        if (args.includes('--rfc') && args.some(a => a.startsWith('--subject-prefix='))) {
+          this.statusMessage = '--subject-prefix and --rfc are incompatible';
+          this.draw();
+          return;
+        }
+        const restArgs = args.filter(a => !a.startsWith('--output-directory='));
+        await this.run(() => ctx.runChecked(['format-patch', range!, ...restArgs]), 'Created patches');
+        const cover = patchOps.coverLetterPath(args, ctx.repoRoot);
+        if (cover && require('fs').existsSync(cover)) {
+          this.showTextBuffer(require('path').basename(cover), require('fs').readFileSync(cover, 'utf8'));
+        }
+        return;
+      }
+      case 'patch-apply':
+        this.transient.open('patch-apply');
+        return;
+      case 'patch-apply-run': {
+        const def = this.changeInfoAtPoint()?.file;
+        const input = await this.prompt(def ? `Apply patch (${def})` : 'Apply patch');
+        if (!input) { this.transient.open('patch-apply'); return; }
+        const file = require('path').isAbsolute(input) ? input : require('path').join(ctx.repoRoot, input);
+        await this.run(() => ctx.runChecked(['apply', ...argStr, '--', file]), 'Applied patch');
+        return;
+      }
+      case 'patch-save':
+        await this.patchSaveFromDiffBuffer(false);
+        return;
+      case 'request-pull': {
+        // email composition dropped per terminal-mappings.md point ruling:
+        // capture `git request-pull` output into the viewer
+        const remoteName = await this.pickRemote('Remote');
+        const url = remoteName ? ctx.config(`remote.${remoteName}.url`) : undefined;
+        if (!url) { this.statusMessage = remoteName ? `No url for ${remoteName}` : 'No remote'; this.draw(); return; }
+        const start = await this.pickRef('Start', true, false, true);
+        if (!start) return;
+        const end = await this.pickRef('End', true) ?? 'HEAD';
+        const r = ctx.run(['request-pull', start, url, end]);
+        const body = r.stdout.trim() || r.stderr.trim() || '(no output)';
+        this.showTextBuffer(`Request pull ${start}${end !== 'HEAD' ? `..${end}` : ''}`, body);
+        if (r.code !== 0) this.statusMessage = `git request-pull failed (${r.code})`;
+        this.draw();
+        return;
+      }
+
+      // ---- Maildir Patches (w, git-am sequencer) ----
+      case 'am-apply-patches': {
+        // region-marked files are used as-is; else read one (file at point)
+        let files: string[] | undefined;
+        const buf = this.buffer;
+        if (buf.hasRegion()) {
+          const sel = buf.siblingSectionsInRegion();
+          if ('sections' in sel && sel.sections.length > 0
+            && sel.sections.every(s => ['file', 'untracked-file'].includes(s.type))) {
+            files = sel.sections
+              .map(s => (s.value as { change?: { file: string } })?.change?.file ?? '')
+              .filter(Boolean);
+          }
+        }
+        if (!files?.length) {
+          const def = this.changeInfoAtPoint()?.file;
+          const input = await this.prompt(def ? `Apply patch (${def})` : 'Apply patch');
+          if (!input) return;
+          files = [input];
+        }
+        const abs = files.map(f => require('path').isAbsolute(f) ? f : require('path').join(ctx.repoRoot, f));
+        await this.suspendAndRun(() => this.runGitWithEditor(['am', ...argStr, '--', ...abs]));
+        return;
+      }
+      case 'am-apply-maildir': {
+        const dir = await this.prompt('Apply mbox or Maildir');
+        if (!dir) return;
+        const abs = require('path').isAbsolute(dir) ? dir : require('path').join(ctx.repoRoot, dir);
+        await this.suspendAndRun(() => this.runGitWithEditor(['am', ...argStr, abs]));
+        return;
+      }
+      case 'am-continue': {
+        if (!this.repo.amState) { this.statusMessage = 'Not applying any patches'; this.draw(); return; }
+        if (this.repo.workingTreeChanges.length > 0) {
+          this.statusMessage = 'Cannot continue due to unstaged changes';
+          this.draw();
+          return;
+        }
+        await this.suspendAndRun(() => this.runGitWithEditor(['am', '--continue']));
+        return;
+      }
+      case 'am-skip': {
+        if (!this.repo.amState) { this.statusMessage = 'Not applying any patches'; this.draw(); return; }
+        await this.suspendAndRun(() => this.runGitWithEditor(['am', '--skip']));
+        return;
+      }
+      case 'am-abort': {
+        if (!this.repo.amState) { this.statusMessage = 'Not applying any patches'; this.draw(); return; }
+        await this.run(() => ctx.runChecked(['am', '--abort']), 'Aborted am');
+        return;
+      }
       default:
         this.statusMessage = `command not implemented yet: ${cmd}`;
         return;
@@ -2545,6 +2909,170 @@ export class TuiApp {
   private enterScreen(): void {
     process.stdout.write(ALT_SCREEN + HIDE_CURSOR);
     if (process.stdin.isTTY) process.stdin.setRawMode(true);
+  }
+
+  // ---------- transferring machinery ([MAP:process] / [MAP:confirm]) ----------
+
+  /**
+   * magit-remote-add port: add the remote, honoring
+   * `tsmagit.remote-add-set-pushdefault` (mirror of
+   * magit-remote-add-set-remote.pushDefault; default ask-if-unset).
+   */
+  private async remoteAddWithPushDefault(name: string, url: string, args: string[]): Promise<void> {
+    const mode = this.ctx.config('tsmagit.remote-add-set-pushdefault') ?? 'ask-if-unset';
+    const cur = this.ctx.config('remote.pushDefault');
+    const asks = mode === 'ask' || (mode === 'ask-if-unset' && cur === undefined);
+    if (asks) {
+      const ok = await this.confirm(`Set \`remote.pushDefault' to "${name}"? `);
+      if (ok) {
+        await this.runStreaming('git', ['remote', 'add', ...args, name, url]);
+        this.ctx.setConfig('remote.pushDefault', name);
+        await this.refresh();
+        this.statusMessage = `Added ${name} (pushDefault)`;
+        this.draw();
+        return;
+      }
+    }
+    await this.runStreaming('git', ['remote', 'add', ...args, name, url]);
+  }
+
+  /** Scope for the remote-variable infixes: configure flow override,
+   * else the current remote, else a prompted one [lisp]. */
+  private async resolveRemoteVarScope(which: string): Promise<string | undefined> {
+    const scope = this.remoteConfigureScope ?? remoteNet.getCurrentRemote(this.ctx)
+      ?? await this.pickRemote('Configure remote');
+    if (!scope) return undefined;
+    void which;
+    return scope;
+  }
+
+  /** magit--git-variable:urls save: set-url --add/--delete diffs. */
+  private async applyRemoteUrlValues(remote: string, push: boolean, prev: string[], next: string[]): Promise<void> {
+    const flag = push ? ['--push'] : [];
+    const added = next.filter(x => !prev.includes(x));
+    const removed = prev.filter(x => !next.includes(x));
+    let first = prev.length === 0; // first value sets, later ones --add
+    for (const v of added) {
+      this.ctx.run(first
+        ? ['remote', 'set-url', ...flag, remote, v]
+        : ['remote', 'set-url', ...flag, '--add', remote, v]);
+      first = false;
+    }
+    for (const v of removed) {
+      this.ctx.run(['remote', 'set-url', ...flag, '--delete', remote, `^${v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`]);
+    }
+    this.statusMessage = next.length ? `remote.${remote}.${push ? 'pushurl' : 'url'} = ${next.join(', ')}` : `Unset remote.${remote}.${push ? 'pushurl' : 'url'}`;
+  }
+
+  /** magit-remote-prune-refspecs port with verbatim prompt wordings. */
+  private async remotePruneRefspecs(): Promise<void> {
+    const ctx = this.ctx;
+    const remote = await this.pickRemote('Prune refspecs of remote');
+    if (!remote) return;
+    const variable = `remote.${remote}.fetch`;
+    const allSpecs = remoteNet.getConfigAll(ctx, variable);
+    const stale = remoteNet.staleRefspecs(ctx, remote);
+    if (stale.length === 0) {
+      this.statusMessage = `No stale refspecs for remote ${remote}`;
+      this.draw();
+      return;
+    }
+    if (stale.length === allSpecs.length) {
+      const choice = await this.readCharCase(`All of ${remote}'s refspecs are stale.  `, [
+        { key: 's', label: 'replace with [d]efault refspec' },
+        { key: 'r', label: '[r]emove remote' },
+        { key: 'a', label: '[a]abort' },
+      ]);
+      if (choice === 's') {
+        remoteNet.setConfigAll(ctx, [remoteNet.defaultRefspec(remote)], variable);
+      } else if (choice === 'r') {
+        await this.run(() => ctx.runChecked(['remote', 'rm', remote]), `Removed ${remote}`);
+        return;
+      } else {
+        this.statusMessage = 'Abort';
+        this.draw();
+        return;
+      }
+      await this.refresh();
+      this.draw();
+      return;
+    }
+    // confirm per shape: single refspec+branch vs item list [lisp]
+    let ok: boolean;
+    if (stale.length === 1 && stale[0]!.refs.length <= 1) {
+      ok = await this.gatedConfirm({
+        action: 'prune-stale-refspecs',
+        prompt: `Prune stale refspec ${stale[0]!.refspec} and branch ${stale[0]!.refs[0] ?? ''}`,
+      });
+    } else {
+      const items = stale.map(s => `${s.refspec}\n${s.refs.map(r => `  ${r}`).join('\n')}`);
+      const total = stale.reduce((n, s) => n + s.refs.length, 0);
+      ok = await this.gatedConfirm({
+        action: 'prune-stale-refspecs',
+        pluralPrompt: `Prune %d stale refspecs and ${total} branches`,
+        items,
+      });
+    }
+    if (!ok) return;
+    const deleted: string[] = [];
+    for (const s of stale) {
+      ctx.run(['config', '--unset', variable, s.refspec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')]);
+      for (const ref of s.refs) {
+        const short = remoteNet.shortRevOf(ctx, ref);
+        deleted.push(remoteNet.deleteBranchLogLine(ref, short));
+        ctx.run(['update-ref', '-d', ref]);
+      }
+    }
+    // magit--log-action wording surfaces in our echo-area analog
+    await this.refresh();
+    this.statusMessage = `Deleting ${deleted.length} branch${deleted.length === 1 ? '' : 'es'}\n${deleted.join('\n')}`;
+    this.draw();
+  }
+
+  /** magit-remote-unshallow port (keeps the upstream reader quirk). */
+  private async remoteUnshallow(args: string[]): Promise<void> {
+    let remote = remoteNet.getCurrentRemote(this.ctx);
+    if (!remote) remote = await this.pickRemote('Delete remote');
+    if (!remote) return;
+    const refspecs = remoteNet.getConfigAll(this.ctx, `remote.${remote}.fetch`);
+    const standard = remoteNet.defaultRefspec(remote);
+    if (refspecs.length === 1 && !refspecs[0]!.includes('*')) {
+      const ok = await this.typedConfirm(`Also replace refspec ${refspecs[0]} with ${standard}? `);
+      if (ok) this.ctx.setConfig(`remote.${remote}.fetch`, standard);
+    }
+    await this.runStreaming('git', ['fetch', ...args, '--unshallow', remote]);
+  }
+
+  /** Single-remote silent selection for tag/matching pushes [lisp]. */
+  private async silentOrPickedRemote(prompt: string): Promise<string | undefined> {
+    const remotes = remoteNet.listRemotes(this.ctx);
+    if (remotes.length === 1) return remotes[0]!;
+    return this.pickRemote(prompt);
+  }
+
+  /**
+   * magit-patch-save port: write the current diff buffer to FILE using the
+   * buffer arguments minus the excluded prefixes (default policy); C-u uses
+   * every buffer argument.
+   */
+  private async patchSaveFromDiffBuffer(_viaKeybinding: boolean): Promise<void> {
+    const b = this.buffer;
+    const isDiffLike = b.meta.kind === 'diff' || b.mode.name === 'revision';
+    if (!isDiffLike) { this.statusMessage = 'Only diff buffers can be saved as patches'; this.draw(); return; }
+    const file = await this.prompt('Write patch file');
+    if (!file) return;
+    const bufArgs = ((b.meta.extraArgs as string[]) ?? []).slice();
+    const usedArgs = patchOps.patchSaveArguments(bufArgs, patchOps.DEFAULT_PATCH_SAVE_POLICY, this.lastCus > 0);
+    // arguments that reproduce the shown differences are always included
+    const target = require('path').isAbsolute(file) ? file : require('path').join(this.ctx.repoRoot, file);
+    const gitArgs = ['diff', '-p', ...usedArgs, ...(b.meta.args as string[]), '--no-color'];
+    const filter = b.meta.fileFilter as string[] | undefined;
+    if (filter?.length) gitArgs.push('--', ...filter);
+    const r = this.ctx.run(gitArgs);
+    require('fs').writeFileSync(target, r.stdout);
+    await this.refresh();
+    this.statusMessage = `Wrote ${target}`;
+    this.draw();
   }
 
   // ---------- at-point helpers ----------
