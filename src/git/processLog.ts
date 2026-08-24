@@ -113,6 +113,7 @@ const VALUE_COMMANDS = new Set([
   'status', 'rev-parse', 'diff', 'log', 'show', 'ls-files', 'shortlog',
   'merge-base', 'describe', 'cat-file', 'for-each-ref', 'symbolic-ref',
   'var', 'check-ignore', 'name-rev', 'blame', 'rev-list', 'config',
+  'cherry', 'ls-tree',
 ]);
 
 export function shouldLogInvocation(program: 'git' | 'shell', args: string[]): boolean {

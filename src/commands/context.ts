@@ -20,6 +20,7 @@ export const GIT_GLOBAL_ARGUMENTS: string[] = [
   '-c', 'color.ui=false',
   '-c', 'color.diff=false',
   '-c', 'diff.noprefix=false',
+  '-c', 'diff.mnemonicPrefix=false',
 ];
 
 export interface InvocationRecord {

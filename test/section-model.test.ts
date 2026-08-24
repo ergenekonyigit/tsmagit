@@ -144,6 +144,15 @@ describe('selection / region model', () => {
     expect('error' in sel && sel.error.toLowerCase()).toContain('sibling');
   });
 
+  it('region ending inside a section body is not a valid selection', () => {
+    const b = sampleBuffer();
+    b.cursor = rowOf(b, 'modified   foo.ts');
+    b.setMark();
+    b.cursor = rowOf(b, '+added'); // hunk body row under foo.ts
+    const sel = b.siblingSectionsInRegion();
+    expect('error' in sel && sel.error).toContain('headings');
+  });
+
   it('selection must include the section at point', () => {
     const b = sampleBuffer();
     b.cursor = rowOf(b, 'modified   foo.ts');

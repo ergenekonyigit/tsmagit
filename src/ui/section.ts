@@ -97,7 +97,7 @@ export function flatten(root: Section): Row[] {
       return;
     }
     const p2 = [...path, s];
-    if (s.header !== '') emit({ text: s.header, style: 'header', section: s, path: p2 });
+    if (s.header !== '') emit({ text: s.header, style: 'header', value: s.value, section: s, path: p2 });
     for (const l of s.lines) emit({ text: l.text, style: l.style, value: l.value, action: l.action, section: s, path: p2 });
     for (const c of s.children) walk(c, p2);
   };
