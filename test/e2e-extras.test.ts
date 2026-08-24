@@ -30,18 +30,21 @@ afterAll(() => {
 });
 
 describe('E2E: interactive rebase (scripted editor)', () => {
-  it('reword an old commit via rebase -i with GIT_SEQUENCE_EDITOR script', async () => {
+  it('reword HEAD via the $EDITOR handoff (commit --amend --only)', async () => {
     const root = makeRepo('reword', 3);
-    const base = path.dirname(root);
-    // Script: rewrite the todo replacing pick with reword is complex; instead use
-    // GIT_SEQUENCE_EDITOR=true + core.editor to accept autosquash-like flow. For a pure
-    // mechanical check we squash nothing and just run a no-op reword of HEAD via amend:
-    void base;
+    void path.dirname(root);
     const app = new TuiApp(root);
     await app.refresh();
     const headHash = g(root, 'rev-parse HEAD').trim();
-    (app as unknown as { prompt: () => Promise<string> }).prompt = async () => 'rewritten subject';
-    await app.execCommand('commit-reword', []);
+    // reword opens COMMIT_EDITMSG prefilled in the external editor
+    const ed = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tsmagit-ed-')), 'ed.sh');
+    fs.writeFileSync(ed, '#!/bin/sh\nprintf "rewritten subject\\n" > "$1"\n', { mode: 0o755 });
+    process.env.GIT_EDITOR = ed;
+    try {
+      await app.execCommand('commit-reword', []);
+    } finally {
+      delete process.env.GIT_EDITOR;
+    }
     expect(g(root, 'log --oneline')).toContain('rewritten subject');
     // same parent, different hash
     expect(g(root, 'rev-parse HEAD').trim()).not.toBe(headHash);

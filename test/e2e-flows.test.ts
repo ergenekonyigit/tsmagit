@@ -43,8 +43,17 @@ describe('E2E: staging & commit flow', () => {
     // modify tracked file and stage all via transient with --all
     fs.appendFileSync(path.join(root, 'f1.txt'), 'two\n');
     await app.refresh();
-    (app as unknown as { prompt: () => Promise<string> }).prompt = async () => 'flow commit';
-    await app.execCommand('commit-create', ['--all']);
+    // commit composes the message in an external editor ([MAP:editor]);
+    // the script lives outside the repo so it stays untracked-invisible
+    const ed = path.join(os.tmpdir(), `tsmagit-editor-${process.pid}.sh`);
+    fs.writeFileSync(ed, '#!/bin/sh\nprintf "flow commit\\n" > "$1"\n', { mode: 0o755 });
+    process.env.GIT_EDITOR = ed;
+    try {
+      await app.execCommand('commit-create', ['--all']);
+    } finally {
+      delete process.env.GIT_EDITOR;
+      fs.rmSync(ed, { force: true });
+    }
 
     const log = g(root, 'log --oneline');
     expect(log).toContain('flow commit');

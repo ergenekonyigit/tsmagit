@@ -38,6 +38,7 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
         { kind: 'command', key: 'C', description: 'Clone', command: 'clone' },
         { kind: 'submenu', key: 'd', description: 'Diffing', menu: 'diff' },
         { kind: 'submenu', key: 'D', description: 'Diff (change)', menu: 'diff-refresh' },
+        { kind: 'submenu', key: 'E', description: 'Ediffing', menu: 'ediff' },
         { kind: 'submenu', key: 'f', description: 'Fetching', menu: 'fetch', when: () => !env.pullOrFetch },
         { kind: 'submenu', key: 'F', description: env.pullOrFetch ? 'Pull and fetch' : 'Pulling', menu: 'pull' },
         { kind: 'command', key: 'g', description: 'Refresh current buffer', command: 'refresh' },
@@ -110,6 +111,15 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
         { kind: 'command', key: 'x', description: 'Reset branch to revision', command: 'branch-reset' },
         { kind: 'command', key: 'k', description: 'Delete branch', command: 'branch-delete' },
         { kind: 'command', key: 'U', description: 'Unset upstream', command: 'branch-unset-upstream' },
+        // leveled-in-lisp suffixes surfaced at the default level (M3 ruling):
+        // o=orphan checkout, r=checkout remote ref, w/W=worktree, h/H=shelve
+        { kind: 'command', key: 'o', description: 'Checkout orphan branch', command: 'branch-orphan' },
+        { kind: 'command', key: 'O', description: 'Checkout or create branch (dwim)', command: 'branch-or-checkout' },
+        { kind: 'command', key: 'r', description: 'Checkout remote ref (fetch + FETCH_HEAD)', command: 'branch-checkout-remote' },
+        { kind: 'submenu', key: 'w', description: 'Worktree', menu: 'worktree' },
+        { kind: 'command', key: 'W', description: 'Create worktree branch', command: 'worktree-branch' },
+        { kind: 'command', key: 'h', description: 'Shelve branch', command: 'branch-shelve' },
+        { kind: 'command', key: 'H', description: 'Unshelve branch', command: 'branch-unshelve' },
       ],
     },
   ]);
@@ -144,25 +154,33 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
   ]);
 
   // ---- c: commit — magit-commit ----
+  // [lisp magit-commit.el]: -v ships pre-enabled (:value); c A=alter,
+  // c n=augment, c W=revise; F/S are instant fixup/squash.
   menus['commit'] = m('commit', 'Head => index', [
     {
       columns: 2,
       bindings: [
         { kind: 'argument', key: '-a', description: 'Stage all modified and deleted', arg: '--all' },
         { kind: 'argument', key: '-e', description: 'Allow empty', arg: '--allow-empty' },
-        { kind: 'argument', key: '-v', description: 'Show diff of what is committed', arg: '--verbose' },
+        { kind: 'argument', key: '-v', description: 'Show diff of what is committed', arg: '--verbose', on: true },
         { kind: 'argument', key: '-n', description: 'No verify (bypass hooks)', arg: '--no-verify' },
         { kind: 'argument', key: '-R', description: 'Claim authorship and reset author date', arg: '--reset-author' },
         { kind: 'option', key: '-A', description: 'Author', arg: '--author=' },
+        { kind: 'option', key: '-D', description: 'Date', arg: '--date=' },
+        { kind: 'argument', key: '-s', description: 'Add Signed-off-by line', arg: '--signoff' },
+        { kind: 'option', key: '-S', description: 'Sign using gpg', arg: '--gpg-sign=' },
+        { kind: 'option', key: '-C', description: 'Reuse message from commit', arg: '--reuse-message=' },
         { kind: 'command', key: 'c', description: 'Commit', command: 'commit-create' },
-        { kind: 'command', key: 'a', description: 'Amend', command: 'commit-amend', args: ['--amend'] },
-        { kind: 'command', key: 'e', description: 'Extend', command: 'commit-extend', args: ['--no-edit', '--amend'] },
-        { kind: 'command', key: 'w', description: 'Reword', command: 'commit-reword', args: ['--only', '--amend'] },
+        { kind: 'command', key: 'a', description: 'Amend', command: 'commit-amend' },
+        { kind: 'command', key: 'e', description: 'Extend', command: 'commit-extend' },
+        { kind: 'command', key: 'w', description: 'Reword', command: 'commit-reword' },
         { kind: 'command', key: 'f', description: 'Fixup', command: 'commit-fixup' },
         { kind: 'command', key: 'F', description: 'Instant fixup', command: 'commit-instant-fixup' },
         { kind: 'command', key: 's', description: 'Squash', command: 'commit-squash' },
         { kind: 'command', key: 'S', description: 'Instant squash', command: 'commit-instant-squash' },
-        { kind: 'command', key: 'A', description: 'Fixup with message edit (augment)', command: 'commit-augment' },
+        { kind: 'command', key: 'A', description: 'Alter', command: 'commit-alter' },
+        { kind: 'command', key: 'n', description: 'Augment', command: 'commit-augment' },
+        { kind: 'command', key: 'W', description: 'Revise', command: 'commit-revise' },
       ],
     },
   ]);
@@ -425,6 +443,8 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
         { kind: 'argument', key: '-f', description: 'Fast-forward only', arg: '--ff-only' },
         { kind: 'argument', key: '-n', description: 'No fast-forward', arg: '--no-ff' },
         { kind: 'option', key: '-s', description: 'Strategy', arg: '--strategy=' },
+        { kind: 'option', key: '-X', description: 'Strategy options', arg: '--strategy-option=' },
+        { kind: 'argument', key: '-m', description: 'Squash commits on merge', arg: '--squash' },
       ],
     },
     {
@@ -434,11 +454,11 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
       bindings: [
         { kind: 'command', key: 'm', description: 'Merge', command: 'merge-plain' },
         { kind: 'command', key: 'e', description: 'Merge and edit message', command: 'merge-editmsg' },
-        { kind: 'command', key: 'n', description: "Merge but don't commit", command: 'merge-nocommit', args: ['--no-commit'] },
-        { kind: 'command', key: 'a', description: 'Absorb (fast-forward)', command: 'merge-absorb', args: ['--ff-only'] },
+        { kind: 'command', key: 'n', description: "Merge but don't commit", command: 'merge-nocommit' },
+        { kind: 'command', key: 'a', description: 'Absorb merged branch', command: 'merge-absorb' },
+        { kind: 'command', key: 'd', description: 'Dissolve current branch', command: 'merge-dissolve' },
         { kind: 'command', key: 'p', description: 'Preview merge', command: 'merge-preview' },
-        { kind: 'command', key: 's', description: 'Squash merge', command: 'merge-squash', args: ['--squash'] },
-        { kind: 'command', key: 'd', description: 'Dissolve (ff only)', command: 'merge-dissolve', args: ['--ff-only'] },
+        { kind: 'command', key: 's', description: 'Squash merge', command: 'merge-squash' },
       ],
     },
     {
@@ -509,22 +529,12 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
   ]);
 
   // ---- r: rebase — magit-rebase ----
+  // [lisp]: default value --autostash; -u --update-refs in the arg pool.
+  // The in-progress group precedes the idle one so continue/skip/edit/abort
+  // win over same-key idle bindings (subset `s` vs skip `s`, elsewhere `e`
+  // vs edit-todo `e`) — predicate gating keeps both reachable.
   const rebaseActive = () => env.rebaseInProgress;
   menus['rebase'] = m('rebase', 'Rebasing onto', [
-    {
-      columns: 2,
-      when: () => !rebaseActive(),
-      bindings: [
-        { kind: 'command', key: 'p', description: 'pushremote', command: 'rebase-pushremote' },
-        { kind: 'command', key: 'u', description: 'upstream', command: 'rebase-upstream' },
-        { kind: 'command', key: 'e', description: 'elsewhere', command: 'rebase-other' },
-        { kind: 'command', key: 'i', description: 'interactively', command: 'rebase-interactive' },
-        { kind: 'command', key: 's', description: 'a subset', command: 'rebase-subset' },
-        { kind: 'command', key: 'f', description: 'to autosquash', command: 'rebase-autosquash' },
-        { kind: 'command', key: 'w', description: 'to reword a commit', command: 'rebase-reword' },
-        { kind: 'command', key: 'k', description: 'to remove a commit', command: 'rebase-remove' },
-      ],
-    },
     {
       title: 'In progress',
       columns: 2,
@@ -534,6 +544,34 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
         { kind: 'command', key: 's', description: 'Skip', command: 'rebase-skip' },
         { kind: 'command', key: 'e', description: 'Edit', command: 'rebase-edit-todo' },
         { kind: 'command', key: 'a', description: 'Abort', command: 'rebase-abort' },
+      ],
+    },
+    {
+      columns: 2,
+      when: () => !rebaseActive(),
+      bindings: [
+        { kind: 'argument', key: '-A', description: 'Autostash', arg: '--autostash', on: true },
+        { kind: 'argument', key: '-k', description: 'Keep empty commits', arg: '--keep-empty' },
+        { kind: 'argument', key: '-u', description: 'Update working branch refs', arg: '--update-refs' },
+        { kind: 'argument', key: '-i', description: 'Interactive', arg: '--interactive' },
+        { kind: 'argument', key: '-f', description: 'Force rebase', arg: '--force-rebase' },
+        { kind: 'option', key: '-r', description: 'Rebase merges', arg: '--rebase-merges=' },
+        { kind: 'option', key: '-s', description: 'Strategy', arg: '--strategy=' },
+        { kind: 'option', key: '-X', description: 'Strategy options', arg: '--strategy-option=' },
+        { kind: 'option', key: '-x', description: 'Exec shell commands', arg: '--exec=' },
+        { kind: 'argument', key: '-d', description: 'Use committer date as author date', arg: '--committer-date-is-author-date' },
+        { kind: 'argument', key: '-t', description: 'Keep original author date', arg: '--ignore-date' },
+        { kind: 'argument', key: '-h', description: 'No verify (bypass hooks)', arg: '--no-verify' },
+        { kind: 'option', key: '-S', description: 'Sign using gpg', arg: '--gpg-sign=' },
+        { kind: 'command', key: 'p', description: 'pushremote', command: 'rebase-pushremote' },
+        { kind: 'command', key: 'u', description: 'upstream', command: 'rebase-upstream' },
+        { kind: 'command', key: 'e', description: 'elsewhere', command: 'rebase-other' },
+        { kind: 'command', key: 's', description: 'a subset', command: 'rebase-subset' },
+        { kind: 'command', key: 'i', description: 'interactively', command: 'rebase-interactive' },
+        { kind: 'command', key: 'f', description: 'to autosquash', command: 'rebase-autosquash' },
+        { kind: 'command', key: 'm', description: 'to edit a commit', command: 'rebase-edit-commit' },
+        { kind: 'command', key: 'w', description: 'to reword a commit', command: 'rebase-reword' },
+        { kind: 'command', key: 'k', description: 'to remove a commit', command: 'rebase-remove' },
       ],
     },
   ]);
@@ -563,15 +601,19 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
     },
   ]);
 
-  // ---- V: revert — magit-revert ----
+  // ---- V: revert — magit-revert (default value --edit [lisp]) ----
   const seqActive = () => env.sequencerInProgress || env.amInProgress;
   menus['revert'] = m('revert', 'Reverting', [
     {
       columns: 1,
       when: () => !seqActive(),
       bindings: [
+        { kind: 'argument', key: '-e', description: 'Edit commit messages', arg: '--edit', on: true },
+        { kind: 'argument', key: '-E', description: "Don't edit commit messages", arg: '--no-edit' },
+        { kind: 'option', key: '-m', description: 'Mainline parent number', arg: '--mainline=' },
+        { kind: 'option', key: '-s', description: 'Strategy', arg: '--strategy=' },
         { kind: 'command', key: 'V', description: 'Revert commit(s) and commit', command: 'revert-commit' },
-        { kind: 'command', key: 'v', description: "Revert changes but don't commit", command: 'revert-nocommit', args: ['--no-commit'] },
+        { kind: 'command', key: 'v', description: "Revert changes but don't commit", command: 'revert-nocommit' },
       ],
     },
     {
@@ -586,14 +628,16 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
     },
   ]);
 
-  // ---- A: cherry-pick — magit-cherry-pick ----
+  // ---- A: cherry-pick — magit-cherry-pick (default value --ff [lisp]) ----
   menus['cherry-pick'] = m('cherry-pick', 'Cherry applying', [
     {
       columns: 1,
       when: () => !seqActive(),
       bindings: [
         { kind: 'argument', key: '-x', description: 'Reference commit in message', arg: '-x' },
-        { kind: 'argument', key: '-F', description: 'Fast-forward', arg: '--ff' },
+        { kind: 'argument', key: '-F', description: 'Fast-forward', arg: '--ff', on: true },
+        { kind: 'option', key: '-m', description: 'Mainline parent number', arg: '--mainline=' },
+        { kind: 'option', key: '-s', description: 'Strategy', arg: '--strategy=' },
         { kind: 'command', key: 'A', description: 'Pick (copy commits)', command: 'cherry-copy' },
         { kind: 'command', key: 'a', description: 'Apply changes', command: 'cherry-apply' },
         { kind: 'command', key: 'h', description: 'Harvest commits', command: 'cherry-harvest' },
@@ -614,6 +658,33 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
       ],
     },
   ], { incompatible: [['--ff', '-x']] });
+
+  // ---- E: ediff — magit-ediff ([MAP:ediff] split by function) ----
+  // Show variants collapse into the internal diff viewer; resolve/stage
+  // variants go to terminal tooling ($EDITOR / native rebuild / mergetool).
+  menus['ediff'] = m('ediff', 'Ediffing', [
+    {
+      title: 'Show',
+      columns: 2,
+      bindings: [
+        { kind: 'command', key: 'u', description: 'current diff (unstaged)', command: 'ediff-show-unstaged' },
+        { kind: 'command', key: 'i', description: 'current diff (staged)', command: 'ediff-show-staged' },
+        { kind: 'command', key: 'w', description: 'worktree vs HEAD', command: 'ediff-show-worktree' },
+        { kind: 'command', key: 'c', description: 'commit at point', command: 'ediff-show-commit' },
+        { kind: 'command', key: 'r', description: 'range', command: 'ediff-show-range' },
+      ],
+    },
+    {
+      title: 'Resolve',
+      columns: 2,
+      bindings: [
+        { kind: 'command', key: 'm', description: 'resolve unmerged file in $EDITOR', command: 'ediff-resolve-file' },
+        { kind: 'command', key: 'M', description: 'rebuild conflict from sides+base (.orig backup)', command: 'ediff-rebuild-file' },
+        { kind: 'command', key: 't', description: 'run git mergetool', command: 'ediff-mergetool' },
+        { kind: 'command', key: 's', description: 'plain stage/unstage at point', command: 'ediff-stage-at-point' },
+      ],
+    },
+  ]);
 
   // ---- X: reset — magit-reset ----
   menus['reset'] = m('reset', 'Resetting HEAD and index', [

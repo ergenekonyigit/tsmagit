@@ -96,6 +96,13 @@ export class TransientEngine {
     if (!menu) { this.statusMessage = `no such menu: ${name}`; return; }
     this.stack = [menu];
     this.active = true;
+    // seed default-on arguments once (:value analog, e.g. commit -v)
+    const saved = this.savedFor(menu);
+    for (const g of menu.groups) {
+      for (const b of g.bindings) {
+        if (b.kind === 'argument' && b.on && !saved.has(b.arg)) saved.set(b.arg, true);
+      }
+    }
   }
 
   /** Open a refresh-style prefix seeded from args active in a target buffer. */

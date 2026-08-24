@@ -25,12 +25,12 @@ Counts below are hand-maintained and mechanically checkable per file:
 |--------------------|-------------------------------------------------------------|-------------|---------|---------|-----------|
 | Interface Concepts | [interface-concepts.md](interface-concepts.md)              | 22          | 2       | 0       | 5         |
 | Inspecting         | [inspecting.md](inspecting.md)                              | 17          | 11      | 0       | 1         |
-| Manipulating       | [manipulating.md](manipulating.md)                          | 0           | 17      | 1       | 1         |
+| Manipulating       | [manipulating.md](manipulating.md)                          | 18          | 0       | 0       | 1         |
 | Transferring       | [transferring.md](transferring.md)                          | 1           | 3       | 3       | 0         |
 | Miscellaneous      | [miscellaneous.md](miscellaneous.md)                        | 0           | 3       | 10      | 0         |
 | Customizing        | [customizing.md](customizing.md)                            | 1           | 2       | 0       | 1         |
 | Plumbing           | [plumbing.md](plumbing.md)                                  | 0           | 3       | 1       | 4         |
-| **Total**          |                                                             | **41**      | **41**  | **15**  | **12**    |
+| **Total**          |                                                             | **59**      | **24**  | **14**   | **12**   |
 
 Review: signed off 2026-08-23, protocol v1
 

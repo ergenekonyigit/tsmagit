@@ -15,6 +15,11 @@ export const FACES: Record<string, Style> = {
   'menu-key': { fg: 'bright-cyan', attrs: ['bold'] },
   'cursor': { attrs: ['inverse'] },
   'status': { fg: 'bright-black' },
+  // magit-sequence faces (in-progress rebase info color coding)
+  'seq-stop': { fg: 'green' },
+  'seq-part': { fg: 'yellow' },
+  'seq-head': { fg: 'bright-blue' },
+  'seq-drop': { fg: 'red' },
 };
 
 export function face(name?: string): string | undefined {

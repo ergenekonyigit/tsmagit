@@ -103,16 +103,20 @@ describe('TuiApp headless', () => {
     }
   });
 
-  it('commit via prompt flow creates a commit', async () => {
+  it('commit via $EDITOR handoff creates a commit', async () => {
     // stage everything first
     await app.run(() => undefined);
     execSync('git add -A', { cwd: root });
     await app.refresh();
-    // simulate prompt answer by monkeypatching prompt()
-    (app as unknown as { prompt: (t: string) => Promise<string> }).prompt = async () => 'test commit msg';
-    await app.refresh();
-    // execute commit-create directly through transient command path
-    await app.execCommand('commit-create', []);
+    // the message is composed in .git/COMMIT_EDITMSG by an external editor
+    const ed = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tsmagit-ed-')), 'ed.sh');
+    fs.writeFileSync(ed, '#!/bin/sh\nprintf "test commit msg\\n" > "$1"\n', { mode: 0o755 });
+    process.env.GIT_EDITOR = ed;
+    try {
+      await app.execCommand('commit-create', []);
+    } finally {
+      delete process.env.GIT_EDITOR;
+    }
     const log = execSync('git log --oneline', { cwd: root, encoding: 'utf8' });
     expect(log).toContain('test commit msg');
   });

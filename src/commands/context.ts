@@ -40,14 +40,14 @@ export class GitContext {
   constructor(public repoRoot: string) {}
 
   /** Run git synchronously (TUI is single-action at a time). */
-  run(args: string[], input?: string, opts?: { cwd?: string }): RunResult {
+  run(args: string[], input?: string, opts?: { cwd?: string; env?: Record<string, string> }): RunResult {
     try {
       const o: SpawnSyncOptionsWithStringEncoding = {
         cwd: opts?.cwd ?? this.repoRoot,
         encoding: 'utf8',
         input: input ?? '',
         maxBuffer: 64 * 1024 * 1024,
-        env: { ...process.env, GIT_PAGER: 'cat', PAGER: 'cat' },
+        env: { ...process.env, GIT_PAGER: 'cat', PAGER: 'cat', ...opts?.env },
       };
       const r = execFileSync(this.executable, [...GIT_GLOBAL_ARGUMENTS, ...args], o);
       const res = { code: 0, stdout: r ?? '', stderr: '' };
@@ -77,9 +77,13 @@ export class GitContext {
   }
 
   /** Run an interactive program (e.g. editor) by suspending the TUI. */
-  async interactive(program: string, args: string[]): Promise<number> {
+  async interactive(program: string, args: string[], opts?: { env?: Record<string, string> }): Promise<number> {
     return new Promise(resolve => {
-      const child = spawn(program, args, { stdio: 'inherit', cwd: this.repoRoot });
+      const child = spawn(program, args, {
+        stdio: 'inherit',
+        cwd: this.repoRoot,
+        env: { ...process.env, ...opts?.env },
+      });
       child.on('close', c => resolve(c ?? 0));
       child.on('error', () => resolve(127));
     });

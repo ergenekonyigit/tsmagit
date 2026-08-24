@@ -35,6 +35,71 @@ export function spinoff(ctx: GitContext, name: string): number {
   return ctx.run(['checkout', '-b', name]).code; // carries uncommitted changes
 }
 
+/**
+ * Spinout ([lisp] magit-branch-spinout): like spinoff but stays on the
+ * current branch — a new branch is created at HEAD carrying the changes.
+ * Behaves as spinoff when there are uncommitted changes.
+ */
+export function spinout(ctx: GitContext, name: string): number {
+  const dirty = ctx.run(['status', '--porcelain']).stdout.trim() !== '';
+  if (dirty) return spinoff(ctx, name);
+  return ctx.run(['branch', name, 'HEAD']).code;
+}
+
+/**
+ * Orphan branch ([lisp] magit-branch-orphan): create and checkout an
+ * orphan BRANCH with contents from revision START.
+ */
+export function branchOrphan(ctx: GitContext, name: string, start = 'HEAD'): number {
+  return ctx.run(['checkout', '--orphan', name, start]).code;
+}
+
+/**
+ * Hybrid dwim checkout-or-create ([lisp] magit-branch-or-checkout):
+ * resolvable input checks out like `b b`; otherwise creates + checks out
+ * a new branch of that name from START.
+ */
+export function branchOrCheckout(ctx: GitContext, arg: string, start?: string): number {
+  const cleaned = arg.replace(/^heads\//, '');
+  if (start === undefined && ctx.revParse(cleaned)) return checkout(ctx, cleaned);
+  if (!start) return 1;
+  return ctx.run(['checkout', '-b', cleaned, start]).code;
+}
+
+/**
+ * Checkout remote ref ([lisp] magit-checkout-remote-ref): fetch REF from
+ * REMOTE and check out FETCH_HEAD.
+ */
+export function checkoutRemoteRef(ctx: GitContext, remote: string, ref: string): number {
+  if (ctx.run(['fetch', remote, ref]).code !== 0) return 1;
+  return ctx.run(['checkout', 'FETCH_HEAD']).code;
+}
+
+/** Shelve a branch: refs/heads/B moves to refs/shelved/YYYY-MM-DD-B. */
+export function branchShelve(ctx: GitContext, name: string): number {
+  const cs = ctx.run(['show', '-s', '--format=%cs', name]);
+  if (cs.code !== 0) return cs.code;
+  const shelved = `refs/shelved/${cs.stdout.trim()}-${name}`;
+  const old = `refs/heads/${name}`;
+  if (ctx.run(['update-ref', shelved, old, '']).code !== 0) return 1;
+  return ctx.run(['branch', '-D', name]).code;
+}
+
+/** Unshelve: refs/shelved/B (date prefix stripped) returns to heads/. */
+export function branchUnshelve(ctx: GitContext, name: string): number {
+  const stripped = /^\d{4}-\d{2}-\d{2}-(.*)$/.exec(name)?.[1] ?? name;
+  const old = `refs/shelved/${name}`;
+  if (ctx.run(['update-ref', `refs/heads/${stripped}`, old, '']).code !== 0) return 1;
+  ctx.run(['update-ref', '-d', old]);
+  return 0;
+}
+
+/** Local branches not merged into their upstream (delete-confirm input). */
+export function unmergedBranches(ctx: GitContext): string[] {
+  const r = ctx.run(['for-each-ref', '--format=%(refname:short)', '--no-merged', 'refs/heads']);
+  return r.stdout.split('\n').map(s => s.trim()).filter(Boolean);
+}
+
 // ---- remote (magit-remote.el) ----
 export function remoteAdd(ctx: GitContext, name: string, url: string): number {
   return ctx.run(['remote', 'add', name, url]).code;

@@ -35,6 +35,21 @@ export async function subjectOf(repoRoot: string, hash: string): Promise<string>
   return stdout.trim();
 }
 
+/** Squash-pick variants ([lisp] magit-commit.el):
+ * fixup/squash = --no-edit batch, alter/augment/revise = --edit flows. */
+export function squashPickArgs(
+  kind: 'fixup' | 'squash' | 'alter' | 'augment' | 'revise',
+  target: string,
+): string[] {
+  switch (kind) {
+    case 'fixup': return ['--fixup=' + target];
+    case 'squash': return ['--squash=' + target];
+    case 'alter': return ['--fixup=amend:' + target];
+    case 'augment': return ['--squash=' + target];
+    case 'revise': return ['--fixup=reword:' + target];
+  }
+}
+
 export async function commitFixupMessage(repoRoot: string, hash: string): Promise<string> {
   return `fixup! ${await subjectOf(repoRoot, hash)}`;
 }
@@ -59,24 +74,43 @@ export async function rewordCommit(repoRoot: string, message?: string): Promise<
   else await gitRun(repoRoot, ['commit', '--amend', '--only']);
 }
 
-/** Instant fixup: create fixup commit then autosquash-rebase onto its parent. */
+/** Merge base of target and HEAD ([lisp] texi "rebase --autosquash
+ * MERGE-BASE"). For a reachable target the base IS the target; the working
+ * autosquash anchor must sit one below it so the target stays inside the
+ * replayed todo — otherwise git cannot fold a fixup of the base commit. */
+export async function mergeBaseWithHead(repoRoot: string, hash: string): Promise<string> {
+  const { stdout } = await gitRun(repoRoot, ['merge-base', hash, 'HEAD']);
+  return stdout.trim();
+}
+
+function autosquashAnchor(base: string, target: string): string {
+  return base === target || base === '' ? `${target}^` : base;
+}
+
+/** Instant fixup: create fixup commit then autosquash-rebase onto the
+ * merge base with HEAD (sequence editor = true keeps the generated todo). */
 export async function instantFixup(repoRoot: string, targetHash: string): Promise<void> {
-  await runCommit(repoRoot, undefined, { fixup: targetHash });
-  const parent = `${targetHash}^`;
-  await autosquashRebase(repoRoot, parent);
+  const base = await mergeBaseWithHead(repoRoot, targetHash);
+  await runCommit(repoRoot, undefined, { fixup: targetHash, noEdit: true });
+  await autosquashRebaseAt(repoRoot, autosquashAnchor(base, targetHash), true);
 }
 
-/** Instant squash. */
+/** Instant squash. The final combined message is written in an editor
+ * session during the rebase phase ([lisp]); the creation itself runs
+ * --no-edit so the "squash!" prefix survives for autosquash. */
 export async function instantSquash(repoRoot: string, targetHash: string): Promise<void> {
-  await runCommit(repoRoot, undefined, { squash: targetHash });
-  const parent = `${targetHash}^`;
-  await autosquashRebase(repoRoot, parent);
+  const base = await mergeBaseWithHead(repoRoot, targetHash);
+  await runCommit(repoRoot, undefined, { squash: targetHash, noEdit: true });
+  await autosquashRebaseAt(repoRoot, autosquashAnchor(base, targetHash), false);
 }
 
-export async function autosquashRebaseAt(repoRoot: string, ontoRef: string): Promise<void> {
-  // non-interactive autosquash: sequence editor = true keeps todo as generated
+export async function autosquashRebaseAt(repoRoot: string, ontoRef: string, pinEditor = true): Promise<void> {
+  // non-interactive autosquash: the todo (sequence) editor is pinned to
+  // `true` so the generated todo survives; for fixups the message editor
+  // is pinned too since no message phase happens
+  const envArgs = pinEditor ? ['-c', 'core.editor=true', '-c', 'sequence.editor=true'] : ['-c', 'sequence.editor=true'];
   try {
-    await gitRun(repoRoot, ['-c', 'core.editor=true', '-c', 'GIT_SEQUENCE_EDITOR=true', 'rebase', '-i', '--autosquash', '--autostash', ontoRef]);
+    await gitRun(repoRoot, [...envArgs, 'rebase', '-i', '--autosquash', '--autostash', ontoRef]);
   } catch (e) {
     // fall back to plain call through env
     const orig = process.env.GIT_SEQUENCE_EDITOR;
@@ -84,8 +118,4 @@ export async function autosquashRebaseAt(repoRoot: string, ontoRef: string): Pro
     try { await gitRun(repoRoot, ['rebase', '-i', '--autosquash', '--autostash', ontoRef]); }
     finally { if (orig === undefined) delete process.env.GIT_SEQUENCE_EDITOR; else process.env.GIT_SEQUENCE_EDITOR = orig; }
   }
-}
-
-export async function autosquashRebase(repoRoot: string, ontoRef: string): Promise<void> {
-  return autosquashRebaseAt(repoRoot, ontoRef);
 }

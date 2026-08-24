@@ -20,10 +20,14 @@ import { GitContext } from '../commands/context';
 import {
   stageFile, unstageFile, stageAll as stageAllOp, unstageAll as unstageAllOp,
   discardFile, stageHunk, unstageHunk, discardHunk, patchForHunk, patchForChange,
+  keepUnmergedSide, rebuildConflictFromStages,
 } from '../commands/apply';
-import { runCommit, extendCommit, instantFixup, instantSquash } from '../commands/commit';
+import { runCommit, extendCommit, instantFixup, instantSquash, squashPickArgs } from '../commands/commit';
 import * as branchCmds from '../commands/branch';
 import * as seqCmds from '../commands/sequence';
+import { resolveEditorCommand, runEditorOnFile, editorBinaryExists, EDITOR_HINT } from '../git/editor';
+import { snapshotStash, applyStashLadder, mergeInProgress as stashMergeGuard, unmergedFiles } from '../git/stash';
+import { computeRebaseRelations, RelationEntry, SequenceFace } from '../git/rebaseInfo';
 import { ViewStack, bufferName, ViewSpec } from './views';
 import { setShowChildCount } from './bufferModel';
 import { ProcessLog, spawnLogged, scanErrorSummary, shouldLogInvocation,
@@ -97,6 +101,10 @@ export class TuiApp {
   private logSelect?: { resolve: (hash: string | undefined) => void; cancel: () => void };
   /** Two-step C-c <key> prefix state for mode-local bindings. */
   private pendingCc = false;
+  /** Prefix arg of the command currently dispatching (C-u semantics). */
+  lastCus = 0;
+  /** One-shot advice hints (Resolving Conflicts diff3 recommendation). */
+  private diff3HintShown = false;
   /** Repository-list rows kept between rebuilds (marks + sort). */
   repoListEntries: RepoListEntry[] = [];
   repoSortColumn = 1;
@@ -317,6 +325,12 @@ export class TuiApp {
   }
 
   private rebuildStatusBuffer(): void {
+    // relation words for a running rebase (Information About In-Progress
+    // Rebase row); computed fresh per refresh against the live git state
+    const relations = this.repo.rebasingState
+      ? computeRebaseRelations(this.ctx, { interactive: this.repo.rebasingState.interactive })
+      : undefined;
+    (this.repo as { rebaseRelations?: ReturnType<typeof computeRebaseRelations> }).rebaseRelations = relations ?? undefined;
     const built = buildStatusSections(this.repo, this.statusViewOptions())[0];
     const root = new Section('root');
     root.children.push(...(built?.children ?? []));
@@ -542,6 +556,7 @@ export class TuiApp {
     }
     const cus = this.prefixCus;
     if (this.prefixCus > 0) this.prefixCus = 0;
+    this.lastCus = cus;
     if (this.transient.active) {
       // Commands inside a transient may open a prompt overlay and await further keys;
       // the main loop must keep running to route them. Queue (don't drop) while busy.
@@ -640,8 +655,17 @@ export class TuiApp {
         this.showRefsBuffer(); return;
       case 'Y': return this.showCherriesBuffer();
       case 'M-RET': return this.visitFileAtPoint(true);
+      case 'e': {
+        // ediff dwim ([MAP:ediff]): an unmerged file resolves in $EDITOR,
+        // everything else opens the Ediffing popup
+        const at = this.changeInfoAtPoint();
+        if (at?.kind === 'unmerged') return this.editWorktreeFile(at.file);
+        this.transient.open('ediff');
+        return;
+      }
+      case 'E': this.transient.open('ediff'); return;
       // core dwim keys (same as dispatch)
-      case 's': return this.stageAtPoint(false);
+      case 's': return this.stageAtPoint(false, cus > 0);
       case 'S': await this.execCommand('stage-all', []); return;
       case 'u': return this.stageAtPoint(true);
       case 'U': await this.run(() => unstageAllOp(this.ctx), 'Unstaged all'); return;
@@ -659,7 +683,7 @@ export class TuiApp {
       case 'V': this.transient.open('revert'); return;
       case 'A': this.transient.open('cherry-pick'); return;
       case 'X': this.transient.open('reset'); return;
-      case 'x': return this.resetQuickly();
+      case 'x': return this.resetQuickly(cus > 0);
       case 't': this.transient.open('tag'); return;
       case 'M': this.transient.open('remote'); return;
       case 'l': this.transient.open('log'); return;
@@ -1026,6 +1050,30 @@ export class TuiApp {
     return confirmAction(this, this.confirmConfig, req);
   }
 
+  /** magit-read-char-case analog: single-key lettered gate rendered in the
+   * echo area; ESC aborts. Labels splice after the bracketed key so the
+   * upstream "[o]urs/upper" shape survives verbatim. */
+  async readCharCase(prompt: string, choices: Array<{ key: string; label: string }>): Promise<string | undefined> {
+    this.statusMessage = `${prompt} ${choices.map(c => `[${c.key}]${c.label}`).join(' ')}`;
+    this.draw();
+    while (true) {
+      const k = await this.takeKey();
+      const hit = choices.find(c => c.key === k);
+      if (hit) { this.statusMessage = ''; return hit.key; }
+      if (k === 'ESC' || k === 'C-g') { this.statusMessage = 'Abort'; return undefined; }
+      this.draw();
+    }
+  }
+
+  /** Final stash-ladder rung ([lisp] s/r/c). */
+  private stashAskChoice(): Promise<'s' | 'r' | 'c' | undefined> {
+    return this.readCharCase('Could not apply stash because of unstaged changes.', [
+      { key: 's', label: 'stage files and apply with "git apply --3way"' },
+      { key: 'r', label: 'apply with "git apply --reject"' },
+      { key: 'c', label: 'cancel' },
+    ]) as Promise<'s' | 'r' | 'c' | undefined>;
+  }
+
   // ---------- completion overlay ([MAP:completion]) ----------
   async pickFrom(items: string[], prompt: string, opts?: Partial<CompletingReadOpts>): Promise<string | undefined> {
     if (items.length === 0) { this.statusMessage = prompt + ': nothing to choose'; return undefined; }
@@ -1152,11 +1200,14 @@ export class TuiApp {
       case 'stage': return this.stageAtPoint(false);
       case 'unstage': return this.stageAtPoint(true);
       case 'stage-all': {
+        // S = `git add -u`; C-u = --all [lisp magit-stage-modified].
+        // stage-all-changes confirms only when something is already staged.
         if (this.repo.indexChanges.length > 0) {
           const ok = await this.gatedConfirm({ action: 'stage-all-changes' });
           if (!ok) return;
         }
-        await this.run(() => stageAllOp(ctx), 'Staged all');
+        await this.run(() => ctx.runChecked(['add', this.lastCus > 0 ? '-A' : '-u', '.']),
+          'Staged all');
         return;
       }
       case 'unstage-all': {
@@ -1174,42 +1225,80 @@ export class TuiApp {
       case 'refresh-all': await this.refreshAll(); return;
       case 'quit': return void this.handleKey('q');
 
-      // commit family
+      // commit family — the message is composed in .git/COMMIT_EDITMSG in
+      // an external editor ([MAP:editor]); git runs without -m
       case 'commit-create': {
-        const msg = await this.prompt('Commit message');
-        if (!msg) { this.statusMessage = 'Aborted'; return; }
-        await this.run(() => ctx.runChecked(['commit', ...argStr, '-m', msg]), 'Committed');
+        if (!(await this.commitAssert(argStr))) return;
+        this.showStagedDiffBeforeEditor();
+        await this.suspendAndRun(() => this.runGitWithEditor(['commit', ...argStr]));
         return;
       }
       case 'commit-amend': {
-        const msg = await this.prompt('Amended message');
-        await this.run(async () => { ctx.runChecked(['commit', '--amend', ...(msg ? ['-m', msg] : [])]); }, 'Amended');
+        // published-amend confirm [lisp]
+        const publishers = this.publishingRefs();
+        if (publishers.length > 0) {
+          const ok = await this.gatedConfirm({
+            action: 'amend-published',
+            prompt: `This commit has already been published to ${publishers.join(', ')}.\nDo you really want to modify it`,
+          });
+          if (!ok) return;
+        }
+        this.showStagedDiffBeforeEditor();
+        const msg = args.includes('--no-edit');
+        await this.suspendAndRun(() => this.runGitWithEditor(
+          ['commit', '--amend', ...argStr], msg ? { GIT_EDITOR: 'true' } : {}));
         return;
       }
       case 'commit-extend': await this.run(() => extendCommit(ctx.repoRoot), 'Extended'); return;
       case 'commit-reword': {
-        const msg = await this.prompt('New message');
-        await this.run(() => ctx.run(['commit', '--amend', '-m', msg]), 'Reworded');
+        this.showStagedDiffBeforeEditor();
+        await this.suspendAndRun(() => this.runGitWithEditor(['commit', '--amend', '--only']));
         return;
       }
       case 'commit-fixup': case 'commit-squash': case 'commit-instant-fixup': case 'commit-instant-squash': {
-        // squash-pick flows consume a selection log (Select from Log row)
-        const target = await this.pickCommitViaLog(cmd.includes('squash') ? 'Squash into commit' : 'Fixup into commit');
+        const squashy = cmd.includes('squash');
+        // target dwim: reachable commit at point, else selection log [lisp]
+        let target = this.reachableCommitAtPoint();
+        if (!target) target = await this.pickCommitViaLog(squashy ? 'Squash into commit' : 'Fixup into commit');
         if (!target) { this.statusMessage = 'Selection aborted'; this.draw(); return; }
-        const flag = cmd.includes('fixup') ? '--fixup' : '--squash';
         if (cmd.startsWith('commit-instant')) {
           await this.run(() => cmd.endsWith('fixup')
-            ? instantFixup(ctx.repoRoot, target)
-            : instantSquash(ctx.repoRoot, target), 'Instant applied');
-        } else {
-          await this.run(() => ctx.run(['commit', flag, target]), 'Created');
+            ? instantFixup(ctx.repoRoot, target!)
+            : instantSquash(ctx.repoRoot, target!), 'Instant applied');
+          return;
         }
+        // magit-commit-squash-confirm gate (default on)
+        const ok = await this.gatedConfirm({
+          action: undefined,
+          prompt: `${squashy ? 'Squash into' : 'Fixup into'} ${target.slice(0, 7)}`,
+        });
+        if (!ok) return;
+        await this.run(() => ctx.runChecked(['commit',
+          ...(squashPickArgs(squashy ? 'squash' : 'fixup', target!)), '--no-edit']), 'Created');
+        return;
+      }
+      case 'commit-alter': {
+        const target = this.reachableCommitAtPoint() ?? await this.pickCommit('Alter commit');
+        if (!target) return;
+        this.showStagedDiffBeforeEditor();
+        await this.suspendAndRun(() => this.runGitWithEditor(
+          ['commit', ...squashPickArgs('alter', target)]));
         return;
       }
       case 'commit-augment': {
-        const target = await this.pickCommit('Augment');
+        const target = this.reachableCommitAtPoint() ?? await this.pickCommit('Augment');
         if (!target) return;
-        await this.run(() => ctx.run(['commit', '--amend', '--no-edit', target]), 'Augmented');
+        this.showStagedDiffBeforeEditor();
+        await this.suspendAndRun(() => this.runGitWithEditor(
+          ['commit', ...squashPickArgs('augment', target)]));
+        return;
+      }
+      case 'commit-revise': {
+        const target = this.reachableCommitAtPoint() ?? await this.pickCommit('Revise commit');
+        if (!target) return;
+        this.showStagedDiffBeforeEditor();
+        await this.suspendAndRun(() => this.runGitWithEditor(
+          ['commit', ...squashPickArgs('revise', target)]));
         return;
       }
 
@@ -1237,6 +1326,52 @@ export class TuiApp {
         if (name) await this.run(() => branchCmds.spinoff(ctx, name), `Spun off to ${name}`);
         return;
       }
+      case 'branch-spinout': {
+        const name = await this.prompt('Spin-out branch name');
+        if (name) await this.run(() => branchCmds.spinout(ctx, name), `Spun out to ${name}`);
+        return;
+      }
+      case 'branch-orphan': {
+        const name = await this.prompt('Orphan branch name');
+        const start = name ? await this.pickRef('With contents from', true) : '';
+        if (name && start) await this.run(() => branchCmds.branchOrphan(ctx, name, start), `On orphan ${name}`);
+        return;
+      }
+      case 'branch-or-checkout': {
+        // hybrid dwim: resolvable input checks out; otherwise create
+        const arg = await this.prompt('Checkout or create branch');
+        if (!arg) return;
+        await this.run(async () => {
+          const cleaned = arg.replace(/^heads\//, '');
+          if (ctx.revParse(cleaned)) { branchCmds.checkout(ctx, cleaned); return; }
+          const start = await this.prompt(`Create and checkout ${cleaned} starting at`);
+          const r = branchCmds.branchOrCheckout(ctx, arg, start || 'HEAD');
+          if (r !== 0) throw new Error('checkout failed');
+        }, `On ${arg}`);
+        return;
+      }
+      case 'branch-checkout-remote': {
+        const remote = await this.pickRemote('Checkout ref from remote');
+        if (!remote) return;
+        ctx.run(['fetch', remote]);
+        const refs = ctx.run(['ls-remote', '--heads', remote]).stdout.split('\n').filter(Boolean)
+          .map(l => l.split('\t')[1]!.replace('refs/heads/', ''));
+        const ref = await this.pickFrom(refs.sort(alphabetical), 'Fetch and checkout ref');
+        if (ref) await this.run(() => branchCmds.checkoutRemoteRef(ctx, remote, ref), `Checked out FETCH_HEAD (${remote}/${ref})`);
+        return;
+      }
+      case 'branch-shelve': {
+        const b = await this.pickBranch('Shelve branch');
+        if (b) await this.run(() => branchCmds.branchShelve(ctx, b), `Shelved ${b}`);
+        return;
+      }
+      case 'branch-unshelve': {
+        const shelved = ctx.run(['for-each-ref', '--format=%(refname:short)', 'refs/shelved'])
+          .stdout.split('\n').map(s => s.trim().replace(/^shelved\//, '')).filter(Boolean);
+        const picked = await this.pickFrom(shelved.sort(alphabetical), 'Unshelve branch');
+        if (picked) await this.run(() => branchCmds.branchUnshelve(ctx, picked), `Unshelved ${picked}`);
+        return;
+      }
       case 'branch-rename': {
         const oldN = await this.pickBranch('Rename branch');
         const newN = oldN ? await this.prompt(`New name for ${oldN}`) : '';
@@ -1244,23 +1379,61 @@ export class TuiApp {
         return;
       }
       case 'branch-delete': {
-        const b = await this.pickBranch('Delete branch');
-        if (!b) return;
-        let r = branchCmds.branchDelete(ctx, b);
-        if (r !== 0) {
-          const ok = await this.gatedConfirm({ action: 'delete-unmerged-branch', prompt: `Delete unmerged branch ${b}` });
+        // region over sibling branch sections offers batch delete [lisp]
+        const buf = this.buffer;
+        let branches: string[] | undefined;
+        if (buf.hasRegion()) {
+          const sel = buf.siblingSectionsInRegion();
+          if ('sections' in sel && sel.sections.length > 1 && sel.sections.every(s => s.type === 'branch')) {
+            branches = sel.sections.map(s => (s.value as { ref?: { name?: string } })?.ref?.name ?? '').filter(Boolean);
+          }
+        }
+        if (!branches) {
+          const b = await this.pickBranch('Delete branch');
+          branches = b ? [b] : [];
+        }
+        if (branches.length === 0) return;
+        if (branches.length > 1) {
+          // selection-as-confirmation: item list + "Delete %d branches? "
+          const ok = await this.gatedConfirm({
+            action: undefined,
+            pluralPrompt: 'Delete %d branches',
+            items: branches,
+          });
           if (!ok) return;
-          r = ctx.run(['branch', '-D', b]).code;
+        }
+        let failed: string[] = [];
+        for (const b of branches) {
+          let r = branchCmds.branchDelete(ctx, b);
+          if (r !== 0) {
+            const unmergedOk = await this.gatedConfirm({
+              action: 'delete-unmerged-branch',
+              prompt: `Delete unmerged branch ${b}`,
+            });
+            if (!unmergedOk) { failed.push(b); continue; }
+            r = ctx.run(['branch', '-D', b]).code;
+          }
+          if (r !== 0) failed.push(b);
         }
         await this.refresh();
-        this.statusMessage = r === 0 ? `Deleted ${b}` : 'Delete failed';
+        this.statusMessage = failed.length === 0
+          ? `Deleted ${branches.length} branch${branches.length === 1 ? '' : 'es'}`
+          : `Failed to delete ${failed.join(', ')}`;
         this.draw();
         return;
       }
       case 'branch-reset': {
         const b = await this.pickBranch('Reset branch');
         const to = b ? await this.pickRef('Reset to', true) : '';
-        if (b && to) await this.run(() => branchCmds.branchReset(ctx, b, to), `Reset ${b}`);
+        if (!b || !to) return;
+        // resetting the CURRENT branch with uncommitted changes discards
+        // them (hard-reset semantics) -> raw hard-confirm ([MAP:confirm])
+        const isCurrent = b === this.repo.HEAD?.name;
+        if (isCurrent && (this.repo.workingTreeChanges.length > 0 || this.repo.indexChanges.length > 0)) {
+          const ok = await this.confirm(`Resetting ${b} to ${to} would lose uncommitted changes. Proceed anyway`);
+          if (!ok) return;
+        }
+        await this.run(() => branchCmds.branchReset(ctx, b, to), `Reset ${b}`);
         return;
       }
       case 'branch-set-upstream': {
@@ -1298,9 +1471,10 @@ export class TuiApp {
         return;
       }
       case 'branch-edit-description': {
-        const b = this.repo.HEAD?.name;
-        const d = b ? await this.prompt('Branch description') : '';
-        if (b && d) { ctx.setConfig(`branch.${b}.description`, d); this.statusMessage = 'Description saved'; this.draw(); }
+        // git branch --edit-description composes in $EDITOR ([MAP:editor])
+        const b = this.repo.HEAD?.name ?? await this.pickBranch('Describe branch');
+        if (!b) return;
+        await this.suspendAndRun(() => this.runGitWithEditor(['branch', '--edit-description', b]));
         return;
       }
       case 'branch-update-default': {
@@ -1629,35 +1803,51 @@ export class TuiApp {
       }
       case 'list-repositories': return this.showRepoList();
 
-      // stash family
+      // stash family ([lisp] magit-stash.el)
       case 'stash-both': {
+        // merge-conflict guard, exact upstream wording
+        if (stashMergeGuard(ctx)) {
+          const ok = await this.confirm('Stashing and resetting during a merge conflict.  Applying the resulting stash won\'t restore the merge state.  Proceed anyway?');
+          if (!ok) { this.statusMessage = 'Abort'; this.draw(); return; }
+        }
         const msg = await this.prompt('Stash message (optional)');
-        await this.runStreaming('git', ['stash', 'push', ...(msg ? ['-m', msg] : []), '-u']);
+        await this.runStreaming('git', ['stash', 'push', ...(msg ? ['-m', msg] : []), ...argStr.filter(a => a === '--include-untracked' || a === '--all'), '-u']);
         return;
       }
-      case 'stash-index': await this.run(() => branchCmds.stashPush(ctx, undefined, ['--keep-index']), 'Stashed index'); return;
-      case 'stash-worktree': await this.run(() => branchCmds.stashPush(ctx, undefined, ['--keep-index']), 'Stashed worktree'); return;
-      case 'stash-keep-index': await this.run(() => branchCmds.stashPush(ctx, undefined, ['--keep-index'])); return;
+      case 'stash-index': await this.runStreaming('git', ['stash', 'push', '--keep-index', ...argStr]); return;
+      case 'stash-worktree': await this.runStreaming('git', ['stash', 'push', ...argStr]); return;
+      case 'stash-keep-index': await this.runStreaming('git', ['stash', 'push', '--keep-index', ...argStr]); return;
       case 'stash-push': {
         const paths = await this.pickFile('Stash path (empty=all)');
         await this.runStreaming('git', ['stash', 'push', ...(paths ? ['--', paths] : [])]);
         return;
       }
-      case 'snapshot-both': case 'snapshot-index': case 'snapshot-worktree': {
-        await this.run(() => branchCmds.stashPush(ctx, 'snapshot', ['-u']));
-        return;
-      }
+      // snapshot variants record state WITHOUT mutating worktree/index
+      case 'snapshot-both': await this.run(() => snapshotStash(ctx, 'both'), 'Snapshot recorded'); return;
+      case 'snapshot-index': await this.run(() => snapshotStash(ctx, 'index'), 'Snapshot recorded'); return;
+      case 'snapshot-worktree': await this.run(() => snapshotStash(ctx, 'worktree'), 'Snapshot recorded'); return;
       case 'snapshot-wip':
-        await this.run(() => branchCmds.stashPush(ctx, 'wip', ['-u']));
+        await this.run(() => snapshotStash(ctx, 'both', `snapshot: WIP on ${this.repo.HEAD?.name ?? 'HEAD'} at ${new Date().toISOString()}`));
         return;
       case 'stash-pop': {
         const i = await this.pickStashIndex('Pop stash');
-        if (i !== undefined) await this.run(() => branchCmds.stashPop(ctx, i), 'Popped');
+        if (i === undefined) return;
+        await this.run(async () => {
+          const r = await applyStashLadder(ctx, i, () => this.stashAskChoice());
+          if (r.code !== 0) throw new Error(`stash apply failed (${r.mode})`);
+          // drop only on complete success: no conflicts left behind
+          if (unmergedFiles(ctx).length > 0) return;
+          branchCmds.stashDrop(ctx, i);
+        }, 'Popped');
         return;
       }
       case 'stash-apply': {
         const i = await this.pickStashIndex('Apply stash');
-        if (i !== undefined) await this.run(() => branchCmds.stashApply(ctx, i), 'Applied');
+        if (i === undefined) return;
+        await this.run(async () => {
+          const r = await applyStashLadder(ctx, i, () => this.stashAskChoice());
+          if (r.code !== 0) throw new Error(`stash apply failed (${r.mode})`);
+        }, 'Applied');
         return;
       }
       case 'stash-drop': {
@@ -1682,19 +1872,63 @@ export class TuiApp {
         if (b && i !== undefined) await this.run(() => branchCmds.stashBranch(ctx, b, i));
         return;
       }
-      case 'stash-branch-here': { const i = await this.pickStashIndex('Branch here'); if (i !== undefined) await this.run(() => branchCmds.stashBranch(ctx, `stash-${Date.now()}`, i)); return; }
+      case 'stash-branch-here': {
+        // B here: create a branch at HEAD, apply the stash there, drop on
+        // complete success ([lisp] magit-stash-branch-here)
+        const name = await this.prompt('Branch here name');
+        const i = name ? await this.pickStashIndex('Stash') : undefined;
+        if (!name || i === undefined) return;
+        await this.run(async () => {
+          ctx.runChecked(['checkout', '-b', name]);
+          const r = await applyStashLadder(ctx, i!, () => this.stashAskChoice());
+          if (r.code !== 0) throw new Error(`stash apply failed (${r.mode})`);
+          if (unmergedFiles(ctx).length > 0) return;
+          branchCmds.stashDrop(ctx, i!);
+        }, `On ${name}`);
+        return;
+      }
       case 'stash-format-patch': { const i = await this.pickStashIndex('Format patch'); if (i !== undefined) return this.showTextBuffer('Patch', ctx.run(['stash', 'show', '-p', `stash@{${i}}`]).stdout); return; }
 
-      // merge family
-      case 'merge-plain': case 'merge-editmsg': case 'merge-nocommit': case 'merge-absorb': case 'merge-dissolve': {
+      // merge family ([lisp] magit-merge.el)
+      case 'merge-plain': case 'merge-editmsg': case 'merge-nocommit': {
         if (this.repo.mergeInProgress) { this.statusMessage = 'Merge already in progress'; return; }
-        if ((this.repo.workingTreeChanges.length > 0)) {
-          const ok = await this.gatedConfirm({ action: 'merge-dirty', prompt: 'Merging with dirty worktree is risky. Continue' });
+        if (this.repo.workingTreeChanges.length > 0) {
+          const ok = await this.confirm('Proceed with merge despite unstaged changes?');
           if (!ok) return;
         }
-        const extra = args.filter(a => a.startsWith('-'));
+        const extra = [...argStr, ...args.filter(a => a === '--no-commit' || a === '--squash' || a === '--ff-only')];
         const ref = await this.pickRef('Merge from');
-        if (ref) await this.run(() => ctx.run(['merge', ...extra, ref]), `Merged ${ref}`);
+        if (!ref) return;
+        if (cmd === 'merge-editmsg') {
+          await this.suspendAndRun(() => seqCmds.mergeEditmsg(ctx, ref));
+        } else {
+          await this.run(() => ctx.run(['merge', ...extra, ref]), `Merged ${ref}`);
+        }
+        return;
+      }
+      case 'merge-absorb': {
+        // absorb: force-push the source branch to its push-remote first,
+        // merge it locally, then delete it
+        const src = await this.pickBranch('Absorb merged branch');
+        if (!src) return;
+        await this.run(async () => {
+          const pushRemote = ctx.config(`branch.${src}.pushRemote`) ?? ctx.config('remote.pushDefault');
+          if (pushRemote) ctx.runChecked(['push', '--force', pushRemote, src]);
+          ctx.runChecked(['merge', ...argStr, src]);
+          branchCmds.branchDelete(ctx, src);
+        }, `Absorbed ${src}`);
+        return;
+      }
+      case 'merge-dissolve': {
+        // dissolve current INTO another local branch (that becomes current)
+        const other = await this.pickBranch('Dissolve into branch');
+        const current = this.repo.HEAD?.name;
+        if (!other || !current) return;
+        await this.run(async () => {
+          ctx.runChecked(['checkout', other]);
+          ctx.runChecked(['merge', '--ff-only', current]);
+          branchCmds.branchDelete(ctx, current);
+        }, `Dissolved ${current} into ${other}`);
         return;
       }
       case 'merge-squash': {
@@ -1704,7 +1938,16 @@ export class TuiApp {
       }
       case 'merge-preview': {
         const ref = await this.pickRef('Preview merge with');
-        if (ref) return this.showTextBuffer(`Merge preview ${ref}`, ctx.run(['merge-tree', '$(git rev-parse HEAD)', ref]).stdout);
+        if (!ref) return;
+        // preview is a parsed diff view; diff arguments are rejected there
+        const mt = ctx.run(['merge-tree', '--write-tree', 'HEAD', ref]);
+        if (mt.code !== 0 && !mt.stdout.trim()) {
+          this.statusMessage = `merge-tree failed: ${mt.stderr.split('\n')[0]}`;
+          this.draw();
+          return;
+        }
+        const tree = mt.stdout.split('\n')[0]!.trim();
+        this.showRawDiff(`Merge preview with ${ref}`, ['HEAD', tree]);
         return;
       }
       case 'merge-abort': {
@@ -1714,90 +1957,157 @@ export class TuiApp {
         return;
       }
 
-      // rebase family
+      // rebase family ([lisp] magit-rebase.el; default arg --autostash)
       case 'rebase-upstream': {
         const onto = await this.pickRef('Rebase onto', false, false, true);
-        if (onto) await this.run(() => seqCmds.rebaseOnto(ctx, onto), 'Rebased');
+        if (onto) await this.run(() => seqCmds.rebaseOnto(ctx, onto, argStr), 'Rebased');
+        return;
+      }
+      case 'rebase-pushremote': {
+        // configure-if-missing dwim (C-u forces the config prompt)
+        let remote = this.pushRemoteName();
+        if (!remote || this.lastCus > 0) {
+          remote = await this.pickRemote(`pushRemote for ${this.repo.HEAD?.name ?? 'branch'}`);
+          if (!remote) return;
+          if (this.repo.HEAD?.name) ctx.setConfig(`branch.${this.repo.HEAD.name}.pushRemote`, remote);
+        }
+        const br = this.repo.HEAD?.name;
+        if (!remote || !br) return;
+        await this.suspendAndRun(() => ctx.interactive('git', ['rebase', ...argStr, `${remote}/${br}`]));
         return;
       }
       case 'rebase-other': {
         const onto = await this.pickRef('Rebase onto');
-        if (onto) await this.run(() => seqCmds.rebaseOnto(ctx, onto), 'Rebased');
+        if (onto) await this.suspendAndRun(() => ctx.interactive('git', ['rebase', ...argStr, onto]));
         return;
       }
       case 'rebase-autosquash': {
         const onto = await this.pickRef('Autosquash onto');
-        if (onto) await this.run(() => seqCmds.rebaseAutosquash(ctx, onto), 'Autosquashed');
+        if (onto) {
+          await this.suspendAndRun(() => this.ctx.interactive('git', [
+            '-c', 'sequence.editor=true', 'rebase', '-i', '--autosquash',
+            ...argStr.filter(a => a !== '--autostash'), onto]));
+        }
         return;
       }
       case 'rebase-subset': {
         const base = await this.pickRef('Base (commits after this)');
         const onto = base ? await this.pickRef('Onto') : '';
-        if (base && onto) await this.run(() => seqCmds.rebaseSubset(ctx, base, onto), 'Subset rebased');
+        if (base && onto) await this.suspendAndRun(() => ctx.interactive('git', ['rebase', ...argStr, '--onto', onto, base]));
         return;
       }
       case 'rebase-interactive': {
         // the beginning of a rebase is selected from a log (Select from Log)
         const onto = await this.pickCommitViaLog('Select beginning of rebase');
-        if (onto) await this.suspendAndRun(() => ctx.interactive('git', ['rebase', '-i', `${onto}^`]));
+        if (onto) await this.suspendAndRun(() => ctx.interactive('git', ['rebase', ...argStr, '-i', `${onto}^`]));
         return;
       }
-      case 'rebase-continue': await this.suspendAndRun(() => ctx.interactive('git', ['rebase', '--continue'])); return;
+      case 'rebase-edit-commit': {
+        const c = this.reachableCommitAtPoint() ?? await this.pickCommitViaLog('Edit commit');
+        if (c) await this.suspendAndRun(() => seqCmds.rebaseEditSingle(ctx, c));
+        return;
+      }
+      case 'rebase-continue':
+        await this.suspendAndRun(() => seqCmds.rebaseContinue(ctx, this.lastCus > 0));
+        return;
       case 'rebase-skip': await this.run(() => seqCmds.rebaseSkip(ctx), 'Skipped'); return;
       case 'rebase-abort': {
-        const ok = await this.gatedConfirm({ action: 'abort-rebase' });
+        const ok = await this.gatedConfirm({ action: 'abort-rebase', prompt: 'Abort this rebase' });
         if (!ok) return;
         await this.run(() => seqCmds.rebaseAbort(ctx), 'Rebase aborted');
         return;
       }
-      case 'rebase-edit-todo': await this.suspendAndRun(() => ctx.interactive('git', ['rebase', '-i', '--continue'])); return;
+      case 'rebase-edit-todo': {
+        // [MAP:editor]: edit .git/rebase-merge/git-rebase-todo directly
+        const todo = require('path').join(ctx.repoRoot, '.git', 'rebase-merge', 'git-rebase-todo');
+        if (require('fs').existsSync(todo)) {
+          const ok = await this.editFileWithGit(todo);
+          if (ok) await this.suspendAndRun(() => seqCmds.rebaseContinue(ctx));
+          return;
+        }
+        await this.suspendAndRun(() => ctx.interactive('git', ['rebase', '-i', '--continue']));
+        return;
+      }
       case 'rebase-reword': {
         const c = await this.pickCommit('Reword commit');
-        if (c) await this.suspendAndRun(() => ctx.interactive('git', ['rebase', '-i', `${c}^`]));
+        if (c) await this.suspendAndRun(() => seqCmds.rebaseRewordSingle(ctx, c));
         return;
       }
       case 'rebase-remove': {
         const c = await this.pickCommit('Drop commit');
-        if (c) await this.run(() => ctx.run(['rebase', '--onto', `${c}^`, c]));
+        if (c) await this.suspendAndRun(() => seqCmds.rebaseRemoveSingle(ctx, c));
         return;
       }
 
-      // revert/cherry family
+      // revert/cherry family ([lisp] magit-sequence.el)
       case 'revert-commit': {
-        const c = await this.pickCommit('Revert commit');
-        if (c) await this.run(() => seqCmds.revertCommits(ctx, [c]), 'Reverted');
+        // default --edit ([lisp]): the message is authored through an
+        // editor session; git skips the editor without an explicit flag
+        const commits = this.commitsInRegion() ?? [await this.pickCommit('Revert commit')];
+        if (commits.filter(Boolean).length === 0) return;
+        const flags = argStr.includes('--no-edit')
+          ? argStr
+          : [...new Set(['--edit', ...argStr])];
+        await this.suspendAndRun(() => this.runGitWithEditor(
+          ['revert', ...flags.filter(a => a !== '--no-commit'), ...commits.filter(Boolean) as string[]]));
         return;
       }
       case 'revert-nocommit': {
-        const c = await this.pickCommit('Revert (no commit)');
-        if (c) await this.run(() => seqCmds.revertCommits(ctx, [c], true), 'Reverted to index');
+        const commits = this.commitsInRegion() ?? [await this.pickCommit('Revert (no commit)')];
+        if (commits.filter(Boolean).length === 0) return;
+        await this.run(() => seqCmds.revertCommits(ctx, commits.filter(Boolean) as string[], true), 'Reverted to index');
         return;
       }
       case 'cherry-copy': {
-        const c = await this.pickCommit('Pick commit');
-        if (c) await this.run(() => seqCmds.cherryPick(ctx, [c]), 'Cherry-picked');
+        const commits = this.commitsInRegion() ?? [await this.pickCommit('Pick commit')];
+        if (commits.filter(Boolean).length === 0) return;
+        await this.run(() => seqCmds.cherryPick(ctx, commits.filter(Boolean) as string[]), 'Cherry-picked');
         return;
       }
       case 'cherry-apply': {
-        const c = await this.pickCommit('Apply changes of commit');
-        if (c) await this.run(() => seqCmds.cherryApplyChanges(ctx, [c]), 'Applied to index');
+        const commits = this.commitsInRegion() ?? [await this.pickCommit('Apply changes of commit')];
+        if (commits.filter(Boolean).length === 0) return;
+        await this.run(() => seqCmds.cherryApplyChanges(ctx, commits.filter(Boolean) as string[]), 'Applied to index');
+        return;
+      }
+      case 'cherry-harvest': {
+        const other = await this.pickBranch('Harvest from branch');
+        if (other) await this.run(() => seqCmds.cherryHarvest(ctx, other), `Harvested ${other}`);
+        return;
+      }
+      case 'cherry-donate': {
+        const other = await this.pickBranch('Donate commits to branch');
+        if (other) await this.run(() => seqCmds.cherryDonate(ctx, other), `Donated to ${other}`);
+        return;
+      }
+      case 'cherry-spinout': {
+        const name = await this.prompt('Spinout branch name');
+        if (name) await this.run(() => seqCmds.cherrySpinout(ctx, name), `Spun out to ${name}`);
+        return;
+      }
+      case 'cherry-spinoff': {
+        const name = await this.prompt('Spin-off branch name');
+        if (name) await this.run(() => seqCmds.cherrySpinoff(ctx, name), `Spun off to ${name}`);
         return;
       }
       case 'sequencer-continue': await this.suspendAndRun(() => seqCmds.sequencerContinue(ctx)); return;
       case 'sequencer-skip': await this.run(() => seqCmds.sequencerSkip(ctx)); return;
       case 'sequencer-abort': {
-        const ok = await this.gatedConfirm({
-          action: this.repo.cherryPickingState ? 'abort-cherry-pick' : 'abort-revert',
-        });
+        // route by the active sequencer; exact upstream wordings
+        const kind = seqCmds.activeSequencer(ctx);
+        const ok = kind === 'revert'
+          ? await this.gatedConfirm({ action: 'abort-revert', prompt: 'Really abort revert' })
+          : await this.gatedConfirm({ action: 'abort-cherry-pick', prompt: 'Really abort cherry-pick' });
         if (!ok) return;
-        await this.run(() => seqCmds.sequencerAbort(ctx), 'Sequence aborted');
+        await this.run(() => seqCmds.sequencerAbort(ctx, kind), 'Sequence aborted');
         return;
       }
 
-      // reset family
+      // reset family ([lisp] magit-reset.el; all prompt for a commit,
+      // defaulting to the one at point)
       case 'reset-mixed': case 'reset-soft': case 'reset-hard': case 'reset-keep': {
         const mode = cmd.split('-')[1] as 'mixed' | 'soft' | 'hard' | 'keep';
-        const prompt = mode === 'hard' ? 'Hard reset current branch to' : `Reset --${mode} current branch to`;
+        const prompt = mode === 'hard' ? 'Hard reset current branch to' : `Reset (--${mode}) current branch to`;
         const to = await this.pickRef(prompt, true);
         if (to) await this.run(() => seqCmds.resetTo(ctx, to, mode), `Reset ${mode} to ${to}`);
         return;
@@ -1808,16 +2118,18 @@ export class TuiApp {
         return;
       }
       case 'reset-worktree': {
+        // worktree only: checkout-index --force [lisp]
         const to = await this.pickRef('Reset worktree to', true);
-        if (to) await this.run(() => seqCmds.resetTo(ctx, to, 'mixed'));
+        if (to) await this.run(() => seqCmds.resetWorktree(ctx, to), 'Worktree reset');
         return;
       }
       case 'checkout-file': {
         const f = await this.pickFile('Checkout file');
-        if (f) await this.run(() => seqCmds.checkoutFile(ctx, f), `Restored ${f}`);
+        const rev = f ? await this.pickRef('From revision', true) : '';
+        if (f && rev) await this.run(() => seqCmds.checkoutFile(ctx, f, rev === 'HEAD' ? 'HEAD' : rev), `Restored ${f}`);
         return;
       }
-      case 'reset-quickly': await this.run(() => seqCmds.resetTo(ctx, 'HEAD', 'hard')); return;
+      case 'reset-quickly': return this.resetQuickly(this.lastCus > 0);
 
       // tag family
       case 'tag-create': case 'tag-release': {
@@ -2010,6 +2322,21 @@ export class TuiApp {
         await this.editWorktreeFile(at.file);
         return;
       }
+      case 'ediff-rebuild-file': {
+        // E M: rebuild the conflicted file natively from sides+base,
+        // keeping the .ORIG backup parity ([MAP:ediff])
+        const at = this.changeInfoAtPoint();
+        if (!at || at.kind !== 'unmerged') { this.statusMessage = 'Not on an unmerged file'; this.draw(); return; }
+        await this.run(() => rebuildConflictFromStages(this.ctx, at.file),
+          `Rebuilt ${at.file} (backup at ${at.file}.orig)`);
+        return;
+      }
+      case 'ediff-stage-at-point': {
+        // E s: plain stage/unstage drop-through
+        const at = this.changeInfoAtPoint();
+        if (!at) return;
+        return this.stageAtPoint(at.kind === 'staged');
+      }
       case 'ediff-mergetool':
         await this.suspendAndRun(() => ctx.interactive('git', ['mergetool']));
         return;
@@ -2081,8 +2408,7 @@ export class TuiApp {
         return;
       }
       case 'log-merged': case 'log-index-wip': case 'log-worktree-wip':
-      case 'cherry-harvest': case 'cherry-donate': case 'cherry-spinout': case 'cherry-spinoff':
-      case 'rebase-pushremote': case 'branch-spinout': case 'submodule-add': case 'list-submodules':
+      case 'submodule-add': case 'list-submodules':
       case 'submodule-register': case 'submodule-populate': case 'submodule-update': case 'submodule-sync':
       case 'submodule-depopulate': case 'submodule-remove': case 'subtree-add': case 'subtree-add-commit':
       case 'subtree-merge': case 'subtree-pull': case 'subtree-push': case 'subtree-split':
@@ -2095,6 +2421,73 @@ export class TuiApp {
         this.statusMessage = `command not implemented yet: ${cmd}`;
         return;
     }
+  }
+
+  /** Refs (remote-tracking branches) containing HEAD = published places. */
+  publishingRefs(): string[] {
+    const r = this.ctx.run(['for-each-ref', '--contains', 'HEAD', '--format=%(refname:short)', 'refs/remotes']);
+    return r.stdout.split('\n').map(s => s.trim()).filter(Boolean);
+  }
+
+  /** Commit at point when reachable from HEAD (fixup/squash target dwim). */
+  reachableCommitAtPoint(): string | undefined {
+    const c = this.commitAtPoint();
+    if (!c) return undefined;
+    const full = this.ctx.revParse(c);
+    if (!full) return undefined;
+    if (full === this.ctx.revParse('HEAD')) return full;
+    return this.ctx.run(['merge-base', '--is-ancestor', full, 'HEAD']).code === 0 ? full : undefined;
+  }
+
+  /**
+   * magit-commit-assert port [lisp]: gates plain create flows. Exact
+   * upstream wordings kept verbatim (double spaces included).
+   */
+  private async commitAssert(args: string[]): Promise<boolean> {
+    const staged = this.repo.indexChanges.length > 0
+      || this.ctx.run(['diff', '--cached', '--quiet']).code !== 0;
+    const unstaged = this.repo.workingTreeChanges.length > 0 || this.repo.untrackedFiles.length > 0;
+    if (staged || (unstaged && args.includes('--all'))
+      || args.some(a => ['--amend', '--allow-empty', '--reset-author', '-R'].includes(a))
+      || args.some(a => a.startsWith('--author=') || a.startsWith('--date='))) {
+      return true;
+    }
+    if (this.repo.rebaseInProgress && !unstaged) {
+      const ok = await this.confirm('Nothing staged.  Continue in-progress rebase? ');
+      if (!ok) return false;
+      await this.suspendAndRun(() => seqCmds.rebaseContinue(this.ctx));
+      return false;
+    }
+    const mergeMsg = require('fs').existsSync(require('path').join(this.ctx.repoRoot, '.git', 'MERGE_MSG'));
+    if (mergeMsg) {
+      if (unmergedFiles(this.ctx).length > 0) {
+        this.statusMessage = 'Unresolved conflicts';
+        this.draw();
+        return false;
+      }
+      if (this.repo.workingTreeChanges.length > 0
+        && !(await this.confirm('Proceed with merge despite unstaged changes? '))) {
+        this.statusMessage = 'Abort';
+        this.draw();
+        return false;
+      }
+      return true;
+    }
+    if (!unstaged) {
+      this.statusMessage = 'Nothing staged (or unstaged)';
+      this.draw();
+      return false;
+    }
+    // magit-commit-ask-to-stage flow
+    const okAll = await this.confirm('Nothing staged.  Commit all uncommitted changes? ');
+    if (!okAll) {
+      this.statusMessage = 'Nothing staged';
+      this.draw();
+      return false;
+    }
+    stageAllOp(this.ctx);
+    await this.refresh();
+    return true;
   }
 
   async suspendShell(cmdline: string): Promise<void> {
@@ -2176,7 +2569,7 @@ export class TuiApp {
     return sec ? [sec] : [];
   }
 
-  async stageAtPoint(unstage: boolean): Promise<void> {
+  async stageAtPoint(unstage: boolean, intentToAdd = false): Promise<void> {
     // hunk-internal region first
     const linePatch = this.hunkRegionPatch();
     if (linePatch) {
@@ -2224,12 +2617,34 @@ export class TuiApp {
         await this.run(() => unstageFile(this.ctx, at.file), `Unstaged ${at.file}`);
         return;
       }
+      // committed change: u reverses it in the index only
+      // ([lisp] magit-unstage-committed dwim) on commit-diff surfaces
+      const mode = this.buffer.mode.name;
+      const diffType = this.buffer.meta.diffType as string | undefined;
+      const isCommitSurface = this.buffer.meta.kind === 'revision' || diffType === 'commit';
+      if ((mode === 'revision' || mode === 'diff') && isCommitSurface) {
+        const revs = this.buffer.meta.revs as string[] | undefined;
+        const range = this.buffer.meta.range as string | undefined;
+        const revArgs = this.buffer.meta.args as string[] | undefined;
+        const c = revs?.[1]
+          ?? (range ? range.split(/\.\.\.?/)[1] : undefined)
+          ?? (this.buffer.meta.kind === 'revision' ? revArgs?.[0] : undefined)
+          ?? this.commitAtPoint();
+        if (!c) { this.statusMessage = 'No commit at point'; return; }
+        await this.run(() => {
+          const patch = this.ctx.run(['diff', `${c}^`, c, '--no-color', '--', at.file]).stdout;
+          this.ctx.runChecked(['apply', '--cached', '--reverse', '--whitespace=nowarn', '-'], patch);
+        }, `Reversed ${at.file} in index`);
+        return;
+      }
       this.statusMessage = 'Not staged at point';
       return;
     }
     if (at.kind === 'staged') { this.statusMessage = 'Already staged'; return; }
     if (at.kind === 'untracked') {
-      await this.run(() => stageFile(this.ctx, at.file), `Staged ${at.file}`);
+      // C-u stages the path only, recording an intent-to-add entry
+      if (intentToAdd) await this.run(() => this.ctx.runChecked(['add', '--intent-to-add', '--', at.file]), `Staged ${at.file} (path only)`);
+      else await this.run(() => stageFile(this.ctx, at.file), `Staged ${at.file}`);
       return;
     }
     if (at.hunkValue && this.hunkAtPoint()) {
@@ -2249,6 +2664,31 @@ export class TuiApp {
         const v = sec.value as { hunk?: { diff: string; diffHeader: string; file: string } };
         return v?.hunk;
       }
+    }
+    return undefined;
+  }
+
+  /** Combined-diff column at point ([lisp] smerge-match-conflict analog):
+   * '+' in the first status column sits on ours, second column theirs. */
+  private unmergedSideAtPoint(): 'o' | 't' | undefined {
+    const row = this.buffer.currentRow();
+    if (!row) return undefined;
+    const t = row.text;
+    if (t.length < 2) return undefined;
+    const c0 = t[0]!, c1 = t[1]!;
+    if (c0 === '+' && c1 !== '+' && c1 !== '-') return 'o';
+    if (c1 === '+' && c0 !== '+' && c0 !== '-') return 't';
+    return undefined;
+  }
+
+  /** Region over sibling commit sections -> their hashes (silent multi-select). */
+  commitsInRegion(): string[] | undefined {
+    const buf = this.buffer;
+    if (!buf.hasRegion()) return undefined;
+    const sel = buf.siblingSectionsInRegion();
+    if ('sections' in sel && sel.sections.length > 0 && sel.sections.every(s => s.type === 'commit')) {
+      const revs = sel.sections.map(s => this.sectionRev(s)!).filter(Boolean);
+      return revs.length ? revs : undefined;
     }
     return undefined;
   }
@@ -2282,39 +2722,65 @@ export class TuiApp {
     return { patch, file: hunk.file };
   }
 
-  /** Apply/reverse class commands (`a` / `v`): apply the thing at point. */
+  /**
+   * Apply/reverse class commands (`a` / `v`): apply the thing at point to
+   * the worktree. C-u falls back to a 3-way merge ([lisp]); reversing
+   * confirms ("Reverse region"/"Reverse hunk"/"Reverse %d hunks from %s").
+   */
   async applyAtPoint(reverse: boolean): Promise<void> {
+    const threeWay = this.lastCus > 0;
     const linePatch = this.hunkRegionPatch();
     if (linePatch) {
-      const flags = reverse ? ['--reverse'] : ['--cached'];
-      await this.run(() => this.ctx.runChecked(['apply', '--whitespace=nowarn', '--recount', '--unidiff-zero', ...flags, '-'], linePatch.patch),
+      if (reverse) {
+        const ok = await this.gatedConfirm({ action: 'reverse', prompt: 'Reverse region' });
+        if (!ok) return;
+      }
+      const flags = ['--whitespace=nowarn', '--recount', '--unidiff-zero',
+        ...(reverse ? ['--reverse'] : []), ...(threeWay ? ['--3way'] : [])];
+      await this.run(() => this.ctx.runChecked(['apply', ...flags, '-'], linePatch.patch),
         reverse ? 'Reversed lines' : 'Applied lines');
       return;
     }
     const targets = this.targetSections(['hunk']);
-    const at = this.changeInfoAtPoint();
-    const ok = await this.gatedConfirm({
-      action: reverse ? 'reverse' : undefined,
-      prompt: targets.length > 1
-        ? `${reverse ? 'Reverse' : 'Apply'} ${targets.length} hunks from ${at?.file ?? ''}`
-        : undefined,
-      items: targets.length > 1 ? targets.map(() => '') : undefined,
-    });
-    if (!ok) return;
-    if (targets.length >= 1 && targets[0]!.type === 'hunk') {
+    if (targets.length >= 1 && targets.every(t => t.type === 'hunk')) {
+      if (reverse) {
+        const file = this.changeInfoAtPoint()?.file ?? '';
+        const ok = await this.gatedConfirm({
+          action: 'reverse',
+          prompt: targets.length > 1 ? undefined : 'Reverse hunk',
+          pluralPrompt: targets.length > 1 ? `Reverse %d hunks from ${file}` : undefined,
+          items: targets.map(() => ''),
+        });
+        if (!ok) return;
+      }
       for (const t of targets) {
         const v = t.value as { hunk?: { diff: string } };
         if (!v?.hunk) continue;
-        const flags = reverse ? ['--reverse'] : [];
-        this.ctx.runChecked(['apply', '--whitespace=nowarn', ...flags, '-'], patchForHunk(v.hunk as never));
+        const flags = ['--whitespace=nowarn', ...(reverse ? ['--reverse'] : []),
+          ...(threeWay ? ['--3way'] : [])];
+        this.ctx.runChecked(['apply', ...flags, '-'], patchForHunk(v.hunk as never));
       }
       await this.refreshCurrentAndStatus();
       this.statusMessage = reverse ? 'Reversed' : 'Applied';
       this.draw();
       return;
     }
-    if (at && !reverse) return this.stageAtPoint(false);
-    this.statusMessage = 'Nothing to apply at point';
+    // whole-file variant: reverse a committed/staged change into the
+    // worktree; plain apply of unstaged content is staging dwim
+    const at = this.changeInfoAtPoint();
+    if (!at) { this.statusMessage = 'Nothing to apply at point'; return; }
+    if (!reverse) return this.stageAtPoint(false);
+    const okFile = await this.gatedConfirm({
+      action: 'reverse',
+      prompt: `Reverse changes in "${at.file}"`,
+    });
+    if (!okFile) return;
+    await this.run(async () => {
+      const diff = at.kind === 'staged'
+        ? this.ctx.run(['diff', '--cached', '--no-color', '--', at.file]).stdout
+        : this.ctx.run(['diff', `${this.commitAtPoint() ?? 'HEAD'}^`, this.commitAtPoint() ?? 'HEAD', '--no-color', '--', at.file]).stdout;
+      this.ctx.runChecked(['apply', '--whitespace=nowarn', ...(threeWay ? ['--3way'] : []), '--reverse', '-'], diff);
+    }, `Reversed ${at.file}`);
   }
 
   async discardAtPoint(): Promise<void> {
@@ -2349,6 +2815,19 @@ export class TuiApp {
     }
     const at = this.changeInfoAtPoint();
     if (!at) { this.statusMessage = 'Nothing at point'; return; }
+    // unmerged file/hunk: keep-side gate ([lisp] "Keep side: [o]urs/upper
+    // [b]ase [t]heirs/lower"); a point inside one side keeps it silently
+    if (at.kind === 'unmerged') {
+      const silent = this.unmergedSideAtPoint();
+      const side = silent ?? await this.readCharCase('Keep side:', [
+        { key: 'o', label: 'urs/upper' },
+        { key: 'b', label: 'ase' },
+        { key: 't', label: 'heirs/lower' },
+      ]) as 'o' | 'b' | 't' | undefined;
+      if (!side) return;
+      await this.run(() => keepUnmergedSide(this.ctx, at.file, side), `Kept ${side === 'o' ? 'ours' : side === 'b' ? 'base' : 'theirs'}`);
+      return;
+    }
     if (at.hunkValue && this.hunkAtPoint()) {
       const isUntracked = at.kind === 'untracked';
       const req: ConfirmRequest = isUntracked
@@ -2375,10 +2854,19 @@ export class TuiApp {
     await this.run(() => discardFile(this.ctx, at.file), `Discarded ${at.file}`);
   }
 
-  async resetQuickly(): Promise<void> {
-    const at = this.changeInfoAtPoint();
-    if (at) await this.run(() => discardFile(this.ctx, at.file), `Checked out ${at.file}`);
-    else this.statusMessage = 'Nothing at point';
+  /**
+   * magit-reset-quickly port: reset HEAD+index to the prompted commit
+   * (defaulting to the one at point); C-u makes it a hard reset.
+   */
+  async resetQuickly(hard = false): Promise<void> {
+    const prompt = hard ? 'Hard reset current branch to' : 'Reset current branch to';
+    const def = this.commitAtPoint() ?? this.repo.HEAD?.name;
+    const items: string[] = [];
+    if (def) items.push(def);
+    const picked = await this.pickFrom(items, prompt, { fallbackDefault: items[0] });
+    if (!picked) return;
+    await this.run(() => seqCmds.resetTo(this.ctx, picked, hard ? 'hard' : 'mixed'),
+      `${hard ? 'Hard reset' : 'Reset'} to ${picked}`);
   }
 
   async visitAtPoint(): Promise<void> {
@@ -2536,31 +3024,89 @@ export class TuiApp {
     return [undefined, undefined];
   }
 
+  // ---------- editor handoff ([MAP:editor] tracer primitive) ----------
+
+  /** Resolve the external editor per git's chain; error+hint when the
+   * chain ends on a binary that cannot run (no built-in fallback). */
+  resolveEditor(): { cmd: string } | { error: string } {
+    const cmd = resolveEditorCommand(process.env, k => this.ctx.config(k));
+    if (!editorBinaryExists(cmd)) return { error: `Cannot run editor "${cmd}" (${EDITOR_HINT})` };
+    return { cmd };
+  }
+
+  /**
+   * Suspend the TUI, spawn an external editor on FILE (the same file git
+   * would use), resume. Returns false when the editor is missing or exited
+   * non-zero — the operation then cancels. No built-in fallback exists.
+   */
+  async editFileWithGit(file: string, opts: { line?: number } = {}): Promise<boolean> {
+    const resolved = this.resolveEditor();
+    if (!('cmd' in resolved)) { this.statusMessage = resolved.error; this.draw(); return false; }
+    const abs = require('path').isAbsolute(file) ? file : require('path').join(this.repoRoot, file);
+    this.leaveScreen();
+    let code: number;
+    try {
+      code = runEditorOnFile(resolved.cmd, abs, { cwd: this.repoRoot, line: opts.line });
+    } finally {
+      this.enterScreen();
+    }
+    if (code < 0) {
+      this.statusMessage = `Cannot run editor "${resolved.cmd}" (${EDITOR_HINT})`;
+      this.draw();
+      return false;
+    }
+    return code === 0;
+  }
+
+  /**
+   * Run git letting it compose its message/todo in an external editor
+   * (`git commit` without -m, `git merge --edit`, rebase todo sessions).
+   * The resolved chain is pinned as GIT_EDITOR so a missing editor fails
+   * with our hint before git starts.
+   */
+  async runGitWithEditor(args: string[], env: Record<string, string> = {}): Promise<number> {
+    const resolved = this.resolveEditor();
+    if (!('cmd' in resolved)) {
+      this.statusMessage = resolved.error;
+      this.draw();
+      return 128;
+    }
+    this.leaveScreen();
+    let code: number;
+    try {
+      code = await this.ctx.interactive(this.ctx.executable, args, {
+        env: { ...env, GIT_EDITOR: resolved.cmd },
+      });
+    } finally {
+      this.enterScreen();
+    }
+    return code;
+  }
+
+  /** Render the staged diff immediately BEFORE launching $EDITOR
+   * ([MAP:editor] single-pane divergence). */
+  private showStagedDiffBeforeEditor(): void {
+    const staged = this.repo.indexChanges.length > 0;
+    if (staged) this.showDiff('staged', ['--cached'], { title: 'Staged changes (while committing)' });
+    else if (this.repo.workingTreeChanges.length > 0) this.showDiff('unstaged', ['--no-color'], { title: 'Unstaged changes (while committing)' });
+  }
+
   /** Suspend the TUI and edit the worktree file ($EDITOR handoff). */
   async editWorktreeFile(file: string, line?: number): Promise<void> {
     const fs = require('fs');
     const path = require('path');
     const abs = path.isAbsolute(file) ? file : path.join(this.repoRoot, file);
     if (!fs.existsSync(abs)) { this.statusMessage = `Not a worktree file: ${file}`; this.draw(); return; }
-    const editor = this.ctx.config('core.editor')
-      ?? process.env.GIT_EDITOR ?? process.env.VISUAL ?? process.env.EDITOR ?? 'vi';
-    const args = line && line > 0 ? [abs, `+${line}`] : [abs];
-    await this.leaveScreenAsync();
-    try {
-      require('child_process').spawnSync(editor, args, { stdio: 'inherit', cwd: this.repoRoot });
-    } finally {
-      await this.enterScreenAsync();
-    }
+    const ok = await this.editFileWithGit(abs, { line });
     await this.refreshCurrentAndStatus();
-    this.statusMessage = `Edited ${file}`;
+    if (ok !== false) {
+      this.statusMessage = `Edited ${file}`;
+      if (!this.diff3HintShown && unmergedFiles(this.ctx).length > 0) {
+        this.diff3HintShown = true;
+        this.statusMessage += ' — Tip: set merge.conflictStyle=diff3 to see the base version';
+      }
+    }
     this.draw();
-  }
-
-  private async leaveScreenAsync(): Promise<void> {
-    this.leaveScreen();
-  }
-  private async enterScreenAsync(): Promise<void> {
-    this.enterScreen();
   }
 
   // ---------- secondary buffers ([MAP:views]) ----------
@@ -2703,6 +3249,21 @@ export class TuiApp {
 
   private findUnlockedByKind(kind: string): MagitBuffer | undefined {
     return this.views.all.find(b => b.meta.kind === kind && !b.meta.locked);
+  }
+
+  /** Parsed diff view over raw git args — no session default injection
+   * (used by merge preview, where diff arguments are rejected). */
+  private showRawDiff(title: string, revArgs: string[]): void {
+    const spec: ViewSpec = { mode: 'diff', value: title };
+    const b = new MagitBuffer({ name: 'diff', title }, bufferName(spec, this.repoRoot, new Set()));
+    b.repoRoot = this.repoRoot;
+    b.meta.kind = 'diff';
+    b.meta.diffType = 'range';
+    b.meta.args = revArgs;
+    b.meta.extraArgs = [];
+    b.meta.context = 3;
+    this.rebuildDiffBuffer(b);
+    this.openViewBuffer(b);
   }
 
   private diffGitArgs(b: MagitBuffer): string[] {

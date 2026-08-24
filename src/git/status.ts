@@ -329,8 +329,9 @@ export async function internalMagitStatus(root: string, opts: StatusOptions = {}
       }
       abHash = undefined;
     } else if (line.startsWith('u ')) {
+      // u XY sub m1 m2 m3 mW h1 h2 h3 <path>
       const parts = line.split(' ');
-      const file = parts.slice(11).join(' ');
+      const file = parts.slice(10).join(' ');
       repo.mergeChanges.push(toMagitChange(root, file, ChangeStatus.Unmerged));
     } else if (line.startsWith('? ')) {
       repo.untrackedFiles.push({ file: line.slice(2), status: ChangeStatus.Untracked });

@@ -6,6 +6,17 @@ import { Section } from '../ui/section';
 import {
   MagitRepository, MagitChange, ChangeStatus, Commit,
 } from '../git/models';
+import type { RebaseSequenceInfo } from '../git/rebaseInfo';
+
+/** Face token for a sequence relation word ([lisp] magit-sequence faces). */
+function sequenceFaceStyle(word: string): string | undefined {
+  switch (word) {
+    case 'stop': case 'like': return 'seq-stop';
+    case 'join': case 'goal': case 'same': case 'work': return 'seq-part';
+    case 'void': case 'poof': case 'gone': return 'seq-drop';
+    default: return undefined;
+  }
+}
 
 const CHANGE_LETTERS: Record<ChangeStatus, string> = {
   [ChangeStatus.Modified]: 'modified',
@@ -164,8 +175,25 @@ export const STATUS_SECTION_HOOKS: StatusSectionHook[] = [
     insert: repo => {
       if (!repo.rebasingState) return undefined;
       const rs = repo.rebasingState;
+      const rel: RebaseSequenceInfo | undefined = (repo as unknown as { rebaseRelations?: RebaseSequenceInfo }).rebaseRelations;
       const done = new Section('rebase-done', `Rebasing onto ${rs.onto} (${rs.done.length}/${rs.done.length + rs.todo.length}):`);
-      rs.done.forEach((c, i) => done.addLine(`${i + 1}. ${c.hash.slice(0, 7)} ${c.message}`, { value: c }));
+      rs.done.forEach((c, i) => {
+        const entry = rel?.entries.get(c.hash);
+        if (entry) {
+          // relation word + color coding ([lisp] magit-sequence-insert-commit)
+          done.addLine(`${entry.word} ${c.hash.slice(0, 7)} ${c.message}`, {
+            value: c,
+            style: sequenceFaceStyle(entry.word)
+              ?? (entry.face === 'head' ? 'seq-head' : entry.face === 'done' ? 'dim' : undefined),
+          });
+        } else {
+          done.addLine(`${i + 1}. ${c.hash.slice(0, 7)} ${c.message}`, { value: c });
+        }
+      });
+      if (rel?.onto) {
+        const isHead = rel.onto.hash === rs.done[rs.done.length - 1]?.hash;
+        done.addLine(`onto ${rel.onto.hash.slice(0, 7)}`, { style: isHead ? 'seq-head' : 'dim' });
+      }
       const todo = new Section('rebase-todo', 'Todo:');
       rs.todo.forEach((c, i) => todo.addLine(`${i + 1}. ${c.hash.slice(0, 7)} ${c.message}`, { value: c }));
       done.children.push(todo);

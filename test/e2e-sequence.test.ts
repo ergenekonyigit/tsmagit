@@ -50,7 +50,13 @@ describe('E2E: sequence operations', () => {
     const app = new TuiApp(root);
     await app.refresh();
     (app as unknown as { pickCommit: () => Promise<string | undefined> }).pickCommit = async () => doomedHash;
-    await app.execCommand('revert-commit', []);
+    // revert commits through the editor handoff; keep the default message
+    process.env.GIT_EDITOR = 'true';
+    try {
+      await app.execCommand('revert-commit', []);
+    } finally {
+      delete process.env.GIT_EDITOR;
+    }
     expect(fs.existsSync(path.join(root, 'doomed.txt'))).toBe(false);
     expect(g(root, 'log --oneline')).toContain('Revert');
   });
@@ -81,9 +87,11 @@ describe('E2E: sequence operations', () => {
 
     const app = new TuiApp(root);
     await app.refresh();
-    (app as unknown as { pickRef: () => Promise<string | undefined> }).pickRef = async () => 'feat';
-    await app.execCommand('merge-absorb', []); // ff-only
+    (app as unknown as { pickBranch: () => Promise<string | undefined> }).pickBranch = async () => 'feat';
+    await app.execCommand('merge-absorb', []); // merge + delete source
     expect(fs.existsSync(path.join(root, 'feat.txt'))).toBe(true);
     expect(g(root, 'log --oneline')).toContain('feat-work');
+    // absorb removes the merged branch afterwards
+    expect(g(root, 'branch --list feat').trim()).toBe('');
   });
 });
