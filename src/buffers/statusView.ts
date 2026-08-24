@@ -180,11 +180,14 @@ export const STATUS_SECTION_HOOKS: StatusSectionHook[] = [
       rs.done.forEach((c, i) => {
         const entry = rel?.entries.get(c.hash);
         if (entry) {
-          // relation word + color coding ([lisp] magit-sequence-insert-commit)
+          // relation word + color coding ([lisp] magit-sequence-insert-commit);
+          // a stop/like entry sitting at HEAD keeps the head face
+          const style = entry.face === 'head'
+            ? 'seq-head'
+            : sequenceFaceStyle(entry.word) ?? (entry.face === 'done' ? 'dim' : undefined);
           done.addLine(`${entry.word} ${c.hash.slice(0, 7)} ${c.message}`, {
             value: c,
-            style: sequenceFaceStyle(entry.word)
-              ?? (entry.face === 'head' ? 'seq-head' : entry.face === 'done' ? 'dim' : undefined),
+            style,
           });
         } else {
           done.addLine(`${i + 1}. ${c.hash.slice(0, 7)} ${c.message}`, { value: c });

@@ -26,7 +26,7 @@ No Ediff reimplementation. **Show** variants (`E u/i/w/c/z`, range compares) col
 into the internal diff viewer — they are just "diff X vs Y". **Resolve/stage**
 variants go to terminal tooling: `e` on an unmerged file and `E m` open the file in
 `$EDITOR` (cursor positioning best-effort); `E M` rebuilds the file from sides+base
-natively (keeping the `.ORIG`-backup parity); `E t` suspends and runs
+natively (keeping the `.orig`-backup parity); `E t` suspends and runs
 `git mergetool`; `E s` drops to plain stage/unstage commands. Pure-Ediff UI rows
 are `n/a-emacs`.
 

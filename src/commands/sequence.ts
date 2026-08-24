@@ -8,11 +8,6 @@ export function mergePlain(ctx: GitContext, ref: string, extra: string[] = []): 
   return ctx.run(['merge', ...extra, ref]).code;
 }
 
-/** Editmsg merge ([lisp]): forces --no-ff and opens the message editor. */
-export function mergeEditmsg(ctx: GitContext, ref: string, extra: string[] = []): Promise<number> {
-  return ctx.interactive('git', ['merge', '--no-ff', '--edit', ...extra, ref]);
-}
-
 export function mergeAbort(ctx: GitContext): number {
   return ctx.run(['merge', '--abort']).code;
 }
@@ -55,10 +50,11 @@ export async function rebaseRewordSingle(ctx: GitContext, c: string): Promise<nu
   return ctx.interactive('git', ['-c', `sequence.editor=${sed}`, 'rebase', '-i', `${c}^`]);
 }
 
-/** Remove a single older commit by dropping its todo line. */
+/** Remove a single older commit by dropping its todo line (anchored to the
+ * pick keyword + trailing space so a longer hash never matches). */
 export async function rebaseRemoveSingle(ctx: GitContext, c: string): Promise<number> {
   const short = ctx.run(['rev-parse', '--short', c]).stdout.trim();
-  const sed = `sed -i -e '/${short}/d'`;
+  const sed = `sed -i -e '/^pick \\(${short}\\) /d'`;
   return ctx.interactive('git', ['-c', `sequence.editor=${sed}`, 'rebase', '-i', `${c}^`]);
 }
 

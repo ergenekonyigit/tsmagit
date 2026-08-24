@@ -113,6 +113,29 @@ describe('Applying (a / v / k)', () => {
     expect(prompts[0]).toBe('Discard hunk');
   });
 
+  it('discard over multiple hunks uses "Discard %d hunks from %s"', async () => {
+    const root = makeRepo('discardmulti');
+    const lines = fs.readFileSync(path.join(root, 'f1.txt'), 'utf8').split('\n');
+    lines[0] = 'EDIT0'; lines[8] = 'EDIT8';
+    fs.writeFileSync(path.join(root, 'f1.txt'), lines.join('\n'));
+    const app = new TuiApp(root);
+    await app.refresh();
+    const unstagedHead = rowOf(app, 'Unstaged changes:');
+    const hunkRows = app.buffer.rows.map((r, i) => ({ r, i })).filter(x => x.i > unstagedHead && x.r.text.startsWith('@@'));
+    expect(hunkRows.length).toBe(2);
+    app.buffer.cursor = hunkRows[0]!.i;
+    app.buffer.setMark();
+    app.buffer.cursor = hunkRows[1]!.i;
+    const prompts: string[] = [];
+    (app as unknown as { gatedConfirm: (r: Record<string, unknown>) => Promise<boolean> })
+      .gatedConfirm = async r => {
+        prompts.push(String(r.pluralPrompt ?? r.prompt));
+        return false; // decline; wording is what matters
+      };
+    await app.handleKey('k');
+    expect(prompts[0]).toContain('Discard %d hunks from f1.txt');
+  });
+
   it('unmerged keep-side gate offers ours/base/theirs and stages the result', async () => {
     const root = makeRepo('keepside');
     g(root, 'checkout -q -b feat');

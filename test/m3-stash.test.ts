@@ -151,4 +151,92 @@ describe('Stashing: snapshot semantics (audit §6)', () => {
     expect(prompts[0]).toContain('Drop stash@{0}');
     expect(g(root, 'stash list').trim()).toBe('');
   });
+
+  it('drop routes through the typed yes/no slow-confirm tier', async () => {
+    const root = makeRepo('typedrop');
+    fs.appendFileSync(path.join(root, 'f1.txt'), 'x\n');
+    const app = new TuiApp(root);
+    await app.refresh();
+    await app.execCommand('snapshot-both', []);
+    await app.refresh();
+    (app as unknown as { pickFrom: (items: string[]) => Promise<string | undefined> })
+      .pickFrom = async items => items[0];
+    let typedPrompt: string | undefined;
+    // real gatedConfirm runs -> drop-stashes sits in the slow-confirm set
+    (app as unknown as { typedConfirm: (p: string) => Promise<boolean> }).typedConfirm = async p => {
+      typedPrompt = p;
+      return true;
+    };
+    await app.execCommand('stash-drop', []);
+    expect(typedPrompt).toContain('Drop stash@{0}');
+    expect(g(root, 'stash list').trim()).toBe('');
+  });
+});
+
+describe('Stashing: z i / z w variants ([lisp] magit-stash-index/-worktree)', () => {
+  it('z i records staged changes only, leaving unstaged changes put', async () => {
+    const root = makeRepo('zi');
+    // multi-line f1 with a staged hunk; separate file carries the unstaged
+    // edit (a full-file staged rewrite tolerates no worktree drift, matching
+    // the lisp "can fail when the worktree is not clean" caveat)
+    const base = Array.from({ length: 10 }, (_, i) => `line${i}`).join('\n') + '\n';
+    fs.writeFileSync(path.join(root, 'f1.txt'), base);
+    fs.writeFileSync(path.join(root, 'f2.txt'), 'tracked-extra\n');
+    g(root, 'add f1.txt f2.txt');
+    fs.writeFileSync(path.join(root, 'f3.txt'), 'untracked\n');
+    fs.appendFileSync(path.join(root, 'f3.txt'), 'unstaged edit\n');
+    const app = new TuiApp(root);
+    await app.refresh();
+    (app as unknown as { prompt: (p: string) => Promise<string> }).prompt = async () => '';
+    await app.execCommand('stash-index', []);
+    // stash exists and carries the staged portion
+    expect(g(root, 'stash list')).toContain('WIP on master');
+    expect(g(root, 'stash show -p "stash@{0}"')).toContain('tracked-extra');
+    // f2 was staged -> removed from index AND worktree
+    expect(fs.existsSync(path.join(root, 'f2.txt'))).toBe(false);
+    expect(g(root, 'diff --cached --name-only').trim()).toBe('');
+    // index and worktree agree again; nothing else moved
+    expect(g(root, 'diff --name-only').trim()).toBe('');
+    expect(fs.readFileSync(path.join(root, 'f3.txt'), 'utf8')).toContain('unstaged edit');
+  });
+
+  it('z i aborts cleanly when unstaged edits overlap the staged hunks', async () => {
+    const root = makeRepo('zidirty');
+    // multi-line file so the staged hunk carries context lines; an unstaged
+    // edit inside that context makes the worktree reverse-apply fail
+    const base = Array.from({ length: 10 }, (_, i) => `line${i}`).join('\n') + '\n';
+    fs.writeFileSync(path.join(root, 'f1.txt'), base);
+    g(root, 'add f1.txt');
+    const stagedLines = base.split('\n'); stagedLines[4] = 'STAGED4';
+    fs.writeFileSync(path.join(root, 'f1.txt'), stagedLines.join('\n'));
+    const dirtyLines = [...stagedLines]; dirtyLines[5] = 'UNSTAGED5';
+    fs.writeFileSync(path.join(root, 'f1.txt'), dirtyLines.join('\n'));
+    const app = new TuiApp(root);
+    await app.refresh();
+    (app as unknown as { prompt: (p: string) => Promise<string> }).prompt = async () => '';
+    await app.execCommand('stash-index', []);
+    // nothing stored: the worktree refused the reverse apply
+    expect(g(root, 'stash list').trim()).toBe('');
+    expect(g(root, 'diff --cached --name-only')).toContain('f1.txt');
+  });
+
+  it('z w records unstaged changes only and keeps the index intact', async () => {
+    const root = makeRepo('zw');
+    // staged change on a.txt, unstaged change on b.txt
+    fs.writeFileSync(path.join(root, 'a.txt'), 'staged\n');
+    g(root, 'add a.txt');
+    fs.writeFileSync(path.join(root, 'f1.txt'), 'base-unstaged\n');
+    const app = new TuiApp(root);
+    await app.refresh();
+    (app as unknown as { prompt: (p: string) => Promise<string> }).prompt = async () => '';
+    await app.execCommand('stash-worktree', []);
+    // stash's shown diff is the unstaged portion only
+    const show = g(root, 'stash show -p "stash@{0}"');
+    expect(show).toContain('f1.txt');
+    expect(show).not.toContain('a.txt');
+    // worktree snapped back to the index state: staged stays, unstaged gone
+    expect(g(root, 'diff --cached --name-only')).toContain('a.txt');
+    expect(g(root, 'diff --name-only').trim()).toBe('');
+    expect(fs.readFileSync(path.join(root, 'f1.txt'), 'utf8')).toBe('one\n');
+  });
 });

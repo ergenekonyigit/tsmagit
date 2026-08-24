@@ -26,7 +26,7 @@ import { runCommit, extendCommit, instantFixup, instantSquash, squashPickArgs } 
 import * as branchCmds from '../commands/branch';
 import * as seqCmds from '../commands/sequence';
 import { resolveEditorCommand, runEditorOnFile, editorBinaryExists, EDITOR_HINT } from '../git/editor';
-import { snapshotStash, applyStashLadder, mergeInProgress as stashMergeGuard, unmergedFiles } from '../git/stash';
+import { snapshotStash, applyStashLadder, stashIndexOnly, stashWorktreeOnly, mergeInProgress as stashMergeGuard, unmergedFiles } from '../git/stash';
 import { computeRebaseRelations, RelationEntry, SequenceFace } from '../git/rebaseInfo';
 import { ViewStack, bufferName, ViewSpec } from './views';
 import { setShowChildCount } from './bufferModel';
@@ -1065,9 +1065,11 @@ export class TuiApp {
     }
   }
 
-  /** Final stash-ladder rung ([lisp] s/r/c). */
-  private stashAskChoice(): Promise<'s' | 'r' | 'c' | undefined> {
-    return this.readCharCase('Could not apply stash because of unstaged changes.', [
+  /** Final stash-ladder rung ([lisp] s/r/c); the blocking files are listed
+   * in the prompt body like upstream. */
+  private stashAskChoice(conflicts: string[]): Promise<'s' | 'r' | 'c' | undefined> {
+    const files = conflicts.length > 0 ? ` To do a three-way merge, these files have to be staged: ${conflicts.join(', ')}` : '';
+    return this.readCharCase(`Could not apply stash because of unstaged changes.${files}`, [
       { key: 's', label: 'stage files and apply with "git apply --3way"' },
       { key: 'r', label: 'apply with "git apply --reject"' },
       { key: 'c', label: 'cancel' },
@@ -1234,13 +1236,20 @@ export class TuiApp {
         return;
       }
       case 'commit-amend': {
-        // published-amend confirm [lisp]
+        // published-amend confirm [lisp]: singular lists the refs, plural
+        // switches to "%d public branches"
         const publishers = this.publishingRefs();
         if (publishers.length > 0) {
-          const ok = await this.gatedConfirm({
-            action: 'amend-published',
-            prompt: `This commit has already been published to ${publishers.join(', ')}.\nDo you really want to modify it`,
-          });
+          const ok = await this.gatedConfirm(publishers.length > 1
+            ? {
+                action: 'amend-published',
+                pluralPrompt: 'This commit has already been published to %d public branches.\nDo you really want to modify it',
+                items: publishers,
+              }
+            : {
+                action: 'amend-published',
+                prompt: `This commit has already been published to ${publishers.join(', ')}.\nDo you really want to modify it`,
+              });
           if (!ok) return;
         }
         this.showStagedDiffBeforeEditor();
@@ -1427,10 +1436,10 @@ export class TuiApp {
         const to = b ? await this.pickRef('Reset to', true) : '';
         if (!b || !to) return;
         // resetting the CURRENT branch with uncommitted changes discards
-        // them (hard-reset semantics) -> raw hard-confirm ([MAP:confirm])
+        // them (hard-reset semantics) -> raw hard-confirm, lisp verbatim
         const isCurrent = b === this.repo.HEAD?.name;
         if (isCurrent && (this.repo.workingTreeChanges.length > 0 || this.repo.indexChanges.length > 0)) {
-          const ok = await this.confirm(`Resetting ${b} to ${to} would lose uncommitted changes. Proceed anyway`);
+          const ok = await this.confirm('Uncommitted changes will be lost.  Proceed? ');
           if (!ok) return;
         }
         await this.run(() => branchCmds.branchReset(ctx, b, to), `Reset ${b}`);
@@ -1814,9 +1823,22 @@ export class TuiApp {
         await this.runStreaming('git', ['stash', 'push', ...(msg ? ['-m', msg] : []), ...argStr.filter(a => a === '--include-untracked' || a === '--all'), '-u']);
         return;
       }
-      case 'stash-index': await this.runStreaming('git', ['stash', 'push', '--keep-index', ...argStr]); return;
-      case 'stash-worktree': await this.runStreaming('git', ['stash', 'push', ...argStr]); return;
-      case 'stash-keep-index': await this.runStreaming('git', ['stash', 'push', '--keep-index', ...argStr]); return;
+      case 'stash-index': {
+        const msg = await this.prompt('Stash message (optional)');
+        await this.run(() => stashIndexOnly(ctx, msg || undefined), 'Stashed index');
+        return;
+      }
+      case 'stash-worktree': {
+        const msg = await this.prompt('Stash message (optional)');
+        const untracked = argStr.includes('--include-untracked') || argStr.includes('--all');
+        await this.run(() => stashWorktreeOnly(ctx, msg || undefined, untracked), 'Stashed worktree');
+        return;
+      }
+      case 'stash-keep-index': {
+        const msg = await this.prompt('Stash message (optional)');
+        await this.runStreaming('git', ['stash', 'push', '--keep-index', ...(msg ? ['-m', msg] : [])]);
+        return;
+      }
       case 'stash-push': {
         const paths = await this.pickFile('Stash path (empty=all)');
         await this.runStreaming('git', ['stash', 'push', ...(paths ? ['--', paths] : [])]);
@@ -1833,7 +1855,7 @@ export class TuiApp {
         const i = await this.pickStashIndex('Pop stash');
         if (i === undefined) return;
         await this.run(async () => {
-          const r = await applyStashLadder(ctx, i, () => this.stashAskChoice());
+          const r = await applyStashLadder(ctx, i, (cs => this.stashAskChoice(cs)));
           if (r.code !== 0) throw new Error(`stash apply failed (${r.mode})`);
           // drop only on complete success: no conflicts left behind
           if (unmergedFiles(ctx).length > 0) return;
@@ -1845,7 +1867,7 @@ export class TuiApp {
         const i = await this.pickStashIndex('Apply stash');
         if (i === undefined) return;
         await this.run(async () => {
-          const r = await applyStashLadder(ctx, i, () => this.stashAskChoice());
+          const r = await applyStashLadder(ctx, i, (cs => this.stashAskChoice(cs)));
           if (r.code !== 0) throw new Error(`stash apply failed (${r.mode})`);
         }, 'Applied');
         return;
@@ -1880,14 +1902,22 @@ export class TuiApp {
         if (!name || i === undefined) return;
         await this.run(async () => {
           ctx.runChecked(['checkout', '-b', name]);
-          const r = await applyStashLadder(ctx, i!, () => this.stashAskChoice());
+          const r = await applyStashLadder(ctx, i!, (cs => this.stashAskChoice(cs)));
           if (r.code !== 0) throw new Error(`stash apply failed (${r.mode})`);
           if (unmergedFiles(ctx).length > 0) return;
           branchCmds.stashDrop(ctx, i!);
         }, `On ${name}`);
         return;
       }
-      case 'stash-format-patch': { const i = await this.pickStashIndex('Format patch'); if (i !== undefined) return this.showTextBuffer('Patch', ctx.run(['stash', 'show', '-p', `stash@{${i}}`]).stdout); return; }
+      case 'stash-format-patch': {
+        const i = await this.pickStashIndex('Format patch');
+        if (i === undefined) return;
+        await this.run(() => {
+          const r = ctx.runChecked(['format-patch', '--always', '-1', `stash@{${i}}`]);
+          return r.stdout.trim();
+        }, 'Patch written');
+        return;
+      }
 
       // merge family ([lisp] magit-merge.el)
       case 'merge-plain': case 'merge-editmsg': case 'merge-nocommit': {
@@ -1900,7 +1930,9 @@ export class TuiApp {
         const ref = await this.pickRef('Merge from');
         if (!ref) return;
         if (cmd === 'merge-editmsg') {
-          await this.suspendAndRun(() => seqCmds.mergeEditmsg(ctx, ref));
+          // under the editor handoff: pre-resolves the chain, pins
+          // GIT_EDITOR, errors with the hint before git starts ([MAP:editor])
+          await this.suspendAndRun(() => this.runGitWithEditor(['merge', '--no-ff', '--edit', ...extra, ref]));
         } else {
           await this.run(() => ctx.run(['merge', ...extra, ref]), `Merged ${ref}`);
         }
@@ -2478,7 +2510,9 @@ export class TuiApp {
       this.draw();
       return false;
     }
-    // magit-commit-ask-to-stage flow
+    // magit-commit-ask-to-stage flow ('verbose' default: show the unstaged
+    // diff before asking)
+    this.showDiff('unstaged', ['--no-color'], { title: 'Unstaged changes' });
     const okAll = await this.confirm('Nothing staged.  Commit all uncommitted changes? ');
     if (!okAll) {
       this.statusMessage = 'Nothing staged';
@@ -2798,7 +2832,7 @@ export class TuiApp {
     const buf = this.buffer;
     if (buf.hasRegion()) {
       const sel = buf.siblingSectionsInRegion();
-      if ('sections' in sel && sel.sections.length > 1) {
+      if ('sections' in sel && sel.sections.length > 1 && sel.sections.every(s => s.type === 'file')) {
         const files = sel.sections.map(s => (s.value as { change?: MagitChangeLike }).change?.file ?? '');
         const ok = await this.gatedConfirm({
           action: 'discard',
@@ -2815,6 +2849,24 @@ export class TuiApp {
     }
     const at = this.changeInfoAtPoint();
     if (!at) { this.statusMessage = 'Nothing at point'; return; }
+    // multi-hunk discard ([lisp] "Discard %d hunks from %s")
+    const hunks = this.targetSections(['hunk']);
+    if (at.kind !== 'untracked' && hunks.length > 1 && hunks.every(t => t.type === 'hunk')) {
+      const ok = await this.gatedConfirm({
+        action: 'discard',
+        pluralPrompt: `Discard %d hunks from ${at.file}`,
+        items: hunks.map(() => ''),
+      });
+      if (!ok) return;
+      await this.run(async () => {
+        for (const t of hunks) {
+          const v = t.value as { hunk?: { diff: string } };
+          if (!v?.hunk) continue;
+          discardHunk(this.ctx, patchForHunk(v.hunk as never));
+        }
+      }, 'Discarded');
+      return;
+    }
     // unmerged file/hunk: keep-side gate ([lisp] "Keep side: [o]urs/upper
     // [b]ase [t]heirs/lower"); a point inside one side keeps it silently
     if (at.kind === 'unmerged') {

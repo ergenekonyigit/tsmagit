@@ -31,19 +31,41 @@ export function setUpstream(ctx: GitContext, branch: string, upstream: string | 
   return ctx.run(['branch', '--set-upstream-to', upstream, branch]).code;
 }
 
+/** Shared spinoff machinery ([lisp] magit--branch-spinoff): create BRANCH at
+ * HEAD, track the current branch's upstream, then rewind the current branch
+ * to its fork point so unpushed commits MOVE to the new branch. */
+function spinoffRewind(ctx: GitContext, name: string, checkoutNew: boolean): number {
+  if (ctx.revParse(name)) return 1; // cannot spin off an existing branch
+  const current = ctx.run(['branch', '--show-current']).stdout.trim();
+  const r = checkoutNew
+    ? ctx.run(['checkout', '-b', name, ...(current ? [current] : [])])
+    : ctx.run(['branch', name, ...(current ? [current] : [])]);
+  if (r.code !== 0) return r.code;
+  if (!current) return 0;
+  const tracked = ctx.run(['rev-parse', '--abbrev-ref', `${current}@{upstream}`]).stdout.trim();
+  const valid = tracked && !tracked.includes('@{');
+  if (valid) ctx.run(['branch', '--set-upstream-to', tracked, name]);
+  // no upstream / no unpushed commits -> new branch only, old one untouched
+  if (!valid) return 0;
+  const base = ctx.run(['merge-base', current, tracked]).stdout.trim();
+  const curTip = ctx.revParse(current);
+  if (!base || base === curTip) return 0;
+  return ctx.run(['update-ref', '-m', `reset: moving to ${base}`, `refs/heads/${current}`, base]).code;
+}
+
 export function spinoff(ctx: GitContext, name: string): number {
-  return ctx.run(['checkout', '-b', name]).code; // carries uncommitted changes
+  return spinoffRewind(ctx, name, true);
 }
 
 /**
  * Spinout ([lisp] magit-branch-spinout): like spinoff but stays on the
- * current branch — a new branch is created at HEAD carrying the changes.
- * Behaves as spinoff when there are uncommitted changes.
+ * current branch — a new branch is created at HEAD carrying the unpushed
+ * commits. Behaves as spinoff when there are uncommitted changes.
  */
 export function spinout(ctx: GitContext, name: string): number {
   const dirty = ctx.run(['status', '--porcelain']).stdout.trim() !== '';
   if (dirty) return spinoff(ctx, name);
-  return ctx.run(['branch', name, 'HEAD']).code;
+  return spinoffRewind(ctx, name, false);
 }
 
 /**

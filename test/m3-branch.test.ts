@@ -47,6 +47,45 @@ describe('Branch Commands', () => {
     expect(fs.readFileSync(path.join(root, 'f1.txt'), 'utf8')).toContain('carry');
   });
 
+  it('b s spinoff moves unpushed commits over and rewinds the old branch ([lisp] magit--branch-spinoff)', async () => {
+    const root = makeRepo('spinrewind');
+    // local-tracking upstream so merge-base/rewind machinery engages
+    g(root, 'branch base');
+    g(root, 'config branch.master.remote .');
+    g(root, 'config branch.master.merge refs/heads/base');
+    fs.writeFileSync(path.join(root, 'w.txt'), 'unpushed\n');
+    g(root, 'add .'); g(root, 'commit -q -m unpushed');
+    const oldTip = g(root, 'rev-parse master').trim();
+    const app = new TuiApp(root);
+    await app.refresh();
+    (app as unknown as { prompt: () => Promise<string> }).prompt = async () => 'side';
+    await app.execCommand('branch-spinoff', []);
+    // the unpushed commits MOVE: side sits at the old tip...
+    expect(g(root, 'branch --show-current').trim()).toBe('side');
+    expect(g(root, 'rev-parse side').trim()).toBe(oldTip);
+    // ...and master is rewound to the fork point
+    expect(g(root, 'rev-parse master').trim()).toBe(g(root, 'rev-parse base').trim());
+    // the new branch tracks the same upstream
+    expect(g(root, 'rev-parse --abbrev-ref side@{upstream}').trim()).toBe('base');
+  });
+
+  it('b S spinout rewinds the current branch to the fork point when clean', async () => {
+    const root = makeRepo('spinoutrewind');
+    g(root, 'branch base');
+    g(root, 'config branch.master.remote .');
+    g(root, 'config branch.master.merge refs/heads/base');
+    fs.writeFileSync(path.join(root, 'w.txt'), 'unpushed\n');
+    g(root, 'add .'); g(root, 'commit -q -m unpushed');
+    const oldTip = g(root, 'rev-parse master').trim();
+    const app = new TuiApp(root);
+    await app.refresh();
+    (app as unknown as { prompt: () => Promise<string> }).prompt = async () => 'side';
+    await app.execCommand('branch-spinout', []);
+    expect(g(root, 'branch --show-current').trim()).toBe('master');
+    expect(g(root, 'rev-parse side').trim()).toBe(oldTip);
+    expect(g(root, 'rev-parse master').trim()).toBe(g(root, 'rev-parse base').trim());
+  });
+
   it('delete confirm wording "Delete unmerged branch %s" gates -D', async () => {
     const root = makeRepo('delunmerged');
     g(root, 'checkout -q -b feat');
@@ -104,7 +143,7 @@ describe('Branch Commands', () => {
     (app as unknown as { pickRef: () => Promise<string | undefined> }).pickRef = async () => 'HEAD~1';
     let asked = false;
     (app as unknown as { confirm: (p: string) => Promise<boolean> }).confirm = async p => {
-      asked = p.startsWith('Resetting feat to');
+      asked = p.startsWith('Uncommitted changes will be lost.');
       return false;
     };
     await app.execCommand('branch-reset', []);
