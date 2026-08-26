@@ -196,4 +196,8 @@ One-off rulings that are not categories:
 - Auto-revert/auto-save of visited files: `n/a-emacs`; manual `g` refresh remains.
 - `describe-section-briefly` (`H`): kept as a dev aid.
 - Repository List sort: a key cycles the sort column.
-- `magit-switch-to-repository-buffer`: exposed via dispatch / `G`, no global binding.
+- `magit-switch-to-repository-buffer`: no global binding upstream; tsmagit
+  exposes display-repository-buffer via dispatch entry + key `J`, matching the
+  4.7.0 mode map (`"J"` → magit-display-repository-buffer) — `G` keeps
+  refresh-all there too (amended by the M5 execution rulings,
+  issue 16 addendum #2).

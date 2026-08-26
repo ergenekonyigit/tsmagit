@@ -29,6 +29,10 @@ import * as remoteNet from '../git/remote';
 import * as patchOps from '../git/patches';
 import { resolveEditorCommand, runEditorOnFile, editorBinaryExists, EDITOR_HINT } from '../git/editor';
 import { snapshotStash, applyStashLadder, stashIndexOnly, stashWorktreeOnly, mergeInProgress as stashMergeGuard, unmergedFiles } from '../git/stash';
+import * as misc from '../commands/miscellaneous';
+import * as wipOps from '../git/wip';
+import * as tagOps from '../git/tag';
+import * as clipboard from '../util/clipboard';
 import { computeRebaseRelations, RelationEntry, SequenceFace } from '../git/rebaseInfo';
 import { ViewStack, bufferName, ViewSpec } from './views';
 import { setShowChildCount } from './bufferModel';
@@ -51,6 +55,9 @@ import {
   buildRepoListSection, sortRepoEntries, RepoListEntry,
 } from '../buffers/refsView';
 import { parseBlamePorcelain, buildBlameSections } from '../buffers/blameView';
+import { sparseEnabledP } from '../git/sparse';
+import { mergingP as notesMergingP } from '../git/notes';
+import * as submoduleOps from '../git/submodule';
 import type { StatusViewOptions } from '../buffers/statusView';
 
 const HIDE_CURSOR = '\x1b[?25l';
@@ -60,7 +67,7 @@ const NORMAL_SCREEN = '\x1b[?1049l';
 
 type OverlayState =
   | { kind: 'menu'; lines: string[] }
-  | { kind: 'prompt'; prompt: string; buffer: string }
+  | { kind: 'prompt'; prompt: string; buffer: string; /** prefill replaced by the first typed key (M4 review #5 ruling). */ prefilled?: boolean }
   | { kind: 'confirm'; prompt: string }
   | { kind: 'typed'; prompt: string; buffer: string }
   | { kind: 'completion'; opts: CompletingReadOpts; state: CompletionState };
@@ -156,6 +163,17 @@ export class TuiApp {
       RET: ({ row }) => {
         const m = row.value as { path?: string } | undefined;
         if (m?.path) void this.openForeignRepoStatus(this.absolutePath(m.path));
+      },
+    });
+    // Modules overview container: RET lists the populated modules
+    defineSectionKeymap('modules', {
+      RET: () => void this.execCommand('list-submodules', []),
+    });
+    // worktree sections (magit-insert-worktrees analog): RET visits status
+    defineSectionKeymap('worktree', {
+      RET: ({ row }) => {
+        const w = row.value as { path?: string } | undefined;
+        if (w?.path) void this.openForeignRepoStatus(this.absolutePath(w.path));
       },
     });
     // repository list bindings
@@ -256,6 +274,29 @@ export class TuiApp {
       amInProgress: !!this.repo?.amState,
       bisectInProgress: !!this.repo?.bisectState,
       pullOrFetch: this.ctx.config('tsmagit.pull-or-fetch') === 't',
+      notesMerging: notesMergingP(this.ctx),
+      wipMode: wipOps.enabledP(this.ctx),
+      sparseEnabled: sparseEnabledP(this.ctx),
+    };
+  }
+
+  /** MiscUi seam for the M5 command flows (structurally satisfied here). */
+  private misc(): misc.MiscUi {
+    return {
+      cus: () => this.lastCus,
+      prompt: (t, d) => this.prompt(t, d),
+      pickFrom: (items, p, o) => this.pickFrom(items, p, o),
+      pickRef: (p, h) => this.pickRef(p, h),
+      pickRemote: p => this.pickRemote(p),
+      confirm: t => this.confirm(t),
+      gatedConfirm: req => this.gatedConfirm(req),
+      say: msg => { this.statusMessage = msg; this.draw(); },
+      streaming: (args, cwd) => this.runStreaming('git', args, cwd),
+      editor: async args => {
+        await this.suspendAndRun(() => this.runGitWithEditor(args));
+        return 0;
+      },
+      openProcessView: () => this.openProcessView(),
     };
   }
 
@@ -610,7 +651,14 @@ export class TuiApp {
       case '?': this.transient.open('dispatch'); return;
       case '$': this.openProcessView(); return;
       case 'g': await this.refreshCurrentAndStatus(); this.statusMessage = 'Refreshed'; return;
+      // G keeps refresh-all (4.7.0 lisp binding); display-repository-buffer
+      // lives on J exactly like magit-mode-map (issue 16 addendum #2).
       case 'G': await this.refreshAll(); this.statusMessage = 'Refreshed all buffers'; return;
+      case 'J': return this.displayRepositoryBuffer();
+      case '>': this.transient.open('sparse'); return;
+      // copy family ([MAP:clipboard]); C-x C-w stays patch-save in diffs
+      case 'C-w': await this.copySectionValue(cus); return;
+      case 'M-w': this.copyBufferRevision(); return;
       // navigation (line-wise)
       case '<down>': case 'j': case 'C-n': buf.moveCursor(1); return;
       case '<up>': case 'C-p': buf.moveCursor(-1); return;
@@ -1015,13 +1063,18 @@ export class TuiApp {
       const value = ov.buffer ?? '';
       this.overlay = undefined;
       this.pendingPromptResolve?.(value);
-    } else if (id === 'C-u') { ov.buffer = '';
-    } else if (id === 'DEL') { ov.buffer = (ov.buffer ?? '').slice(0, -1);
+    } else if (id === 'C-u') { ov.buffer = ''; ov.prefilled = false;
+    } else if (id === 'DEL') { ov.buffer = (ov.buffer ?? '').slice(0, -1); ov.prefilled = false;
     } else if (id === 'ESC' || id === 'C-c') {
       this.overlay = undefined;
       this.pendingPromptResolve?.('');
     } else if (id.startsWith('M-')) { /* ignore alt combos */
-    } else if (id.length === 1) { ov.buffer = (ov.buffer ?? '') + id; }
+    } else if (id.length === 1) {
+      // replace-on-first-key: typing after a prefill REPLACES it instead of
+      // appending ("1.2.3" + "4" ⇒ "4", not "1.2.34"); issue 16 addendum #7
+      if (ov.prefilled) { ov.buffer = id; ov.prefilled = false; }
+      else ov.buffer = (ov.buffer ?? '') + id;
+    }
     this.draw();
   }
 
@@ -1030,7 +1083,11 @@ export class TuiApp {
   prompt(text: string, defaultValue?: string): Promise<string> {
     return new Promise(resolve => {
       this.pendingPromptResolve = v => resolve(v);
-      this.overlay = { kind: 'prompt', prompt: text, buffer: defaultValue ?? '' };
+      this.overlay = {
+        kind: 'prompt', prompt: text,
+        buffer: defaultValue ?? '',
+        prefilled: defaultValue !== undefined && defaultValue !== '',
+      };
     });
   }
 
@@ -1144,15 +1201,18 @@ export class TuiApp {
   private completionInlineResolver?: (v: string | undefined) => void;
 
   // ---------- command plumbing ----------
-  async run(fn: () => unknown, successMsg?: string): Promise<void> {
+  async run(fn: () => unknown, successMsg?: string): Promise<boolean> {
     try {
       await fn();
       await this.refresh();
       if (successMsg) this.statusMessage = successMsg;
+      this.draw();
+      return true;
     } catch (e) {
       this.statusMessage = `error: ${(e as Error).message}`;
+      this.draw();
+      return false;
     }
-    this.draw();
   }
 
   /** Streaming side-effect run ([MAP:process]): output flows inline into the
@@ -1228,7 +1288,7 @@ export class TuiApp {
     const argStr = args.filter(a => a.startsWith('-') && !a.startsWith('--set-upstream='));
     switch (cmd) {
       // staging family
-      case 'stage': return this.stageAtPoint(false);
+      case 'stage': return this.stageAtPoint(false, this.lastCus > 0);
       case 'unstage': return this.stageAtPoint(true);
       case 'stage-all': {
         // S = `git add -u`; C-u = --all [lisp magit-stage-modified].
@@ -1237,8 +1297,9 @@ export class TuiApp {
           const ok = await this.gatedConfirm({ action: 'stage-all-changes' });
           if (!ok) return;
         }
-        await this.run(() => ctx.runChecked(['add', this.lastCus > 0 ? '-A' : '-u', '.']),
+        const ok = await this.run(() => ctx.runChecked(['add', this.lastCus > 0 ? '-A' : '-u', '.']),
           'Staged all');
+        if (ok) this.wipTrigger('stage-all');
         return;
       }
       case 'unstage-all': {
@@ -1246,6 +1307,8 @@ export class TuiApp {
           const ok = await this.gatedConfirm({ action: 'unstage-all-changes' });
           if (!ok) return;
         }
+        // [MAP:wip]: snapshot before the unstage-all family
+        this.wipTrigger('unstage-all');
         await this.run(() => unstageAllOp(ctx), 'Unstaged all');
         return;
       }
@@ -2095,9 +2158,6 @@ export class TuiApp {
       case 'snapshot-both': await this.run(() => snapshotStash(ctx, 'both'), 'Snapshot recorded'); return;
       case 'snapshot-index': await this.run(() => snapshotStash(ctx, 'index'), 'Snapshot recorded'); return;
       case 'snapshot-worktree': await this.run(() => snapshotStash(ctx, 'worktree'), 'Snapshot recorded'); return;
-      case 'snapshot-wip':
-        await this.run(() => snapshotStash(ctx, 'both', `snapshot: WIP on ${this.repo.HEAD?.name ?? 'HEAD'} at ${new Date().toISOString()}`));
-        return;
       case 'stash-pop': {
         const i = await this.pickStashIndex('Pop stash');
         if (i === undefined) return;
@@ -2346,7 +2406,8 @@ export class TuiApp {
       case 'cherry-apply': {
         const commits = this.commitsInRegion() ?? [await this.pickCommit('Apply changes of commit')];
         if (commits.filter(Boolean).length === 0) return;
-        await this.run(() => seqCmds.cherryApplyChanges(ctx, commits.filter(Boolean) as string[]), 'Applied to index');
+        const ok = await this.run(() => seqCmds.cherryApplyChanges(ctx, commits.filter(Boolean) as string[]), 'Applied to index');
+        if (ok) this.wipTrigger('cherry-apply');
         return;
       }
       case 'cherry-harvest': {
@@ -2388,7 +2449,12 @@ export class TuiApp {
         const mode = cmd.split('-')[1] as 'mixed' | 'soft' | 'hard' | 'keep';
         const prompt = mode === 'hard' ? 'Hard reset current branch to' : `Reset (--${mode}) current branch to`;
         const to = await this.pickRef(prompt, true);
-        if (to) await this.run(() => seqCmds.resetTo(ctx, to, mode), `Reset ${mode} to ${to}`);
+        if (to) {
+          // [MAP:wip]: hard/keep reset the worktree ⇒ snapshot first
+          if (mode === 'hard') this.wipTrigger('reset-hard');
+          if (mode === 'keep') this.wipTrigger('reset-keep');
+          await this.run(() => seqCmds.resetTo(ctx, to, mode), `Reset ${mode} to ${to}`);
+        }
         return;
       }
       case 'reset-index-to': {
@@ -2410,38 +2476,61 @@ export class TuiApp {
       }
       case 'reset-quickly': return this.resetQuickly(this.lastCus > 0);
 
-      // tag family
-      case 'tag-create': case 'tag-release': {
-        const name = await this.prompt('Tag name');
-        if (!name) return;
-        const at = await this.pickRef('On ref', true);
-        const msg = await this.prompt('Annotation (optional)');
-        if (at) await this.run(() => branchCmds.tagCreate(ctx, name, at, msg || undefined), `Tagged ${name}`);
+      // tag family ([lisp] magit-tag.el; flows in commands/miscellaneous)
+      case 'tag-create':
+        await this.run(() => misc.tagCreate(ctx, this.misc(), argStr));
+        return;
+      case 'tag-release': {
+        // C-u ⇒ annotated like t t [lisp]
+        const wargs = this.lastCus > 0 && !argStr.includes('--annotate')
+          ? [...argStr, '--annotate'] : argStr;
+        // the flow suspends internally when it composes in $EDITOR
+        await this.run(() => misc.tagRelease(ctx, this.misc(), wargs));
         return;
       }
       case 'tag-delete': {
-        const t = await this.pickTag('Delete tag');
-        if (!t) return;
-        const ok = await this.gatedConfirm({ prompt: `Delete tag ${t}` });
-        if (!ok) return;
-        await this.run(() => branchCmds.tagDelete(ctx, [t]), `Deleted ${t}`);
+        // region marking multiple tags deletes those [lisp]
+        let tags: string[] | undefined;
+        const buf = this.buffer;
+        if (buf.hasRegion()) {
+          const sel = buf.siblingSectionsInRegion();
+          if ('sections' in sel && sel.sections.length > 1 && sel.sections.every(s => s.type === 'tag')) {
+            tags = sel.sections.map(s => (s.value as { ref?: { name?: string } })?.ref?.name ?? '').filter(Boolean);
+          }
+        }
+        if (!tags) {
+          const def = this.tagAtPoint() ?? await this.pickTag('Delete tag');
+          tags = def ? [def] : [];
+        }
+        await this.run(() => misc.tagDelete(ctx, this.misc(), tags), undefined);
         return;
       }
-      case 'tag-prune': await this.run(() => branchCmds.tagPrune(ctx)); return;
+      case 'tag-prune': {
+        await this.run(() => misc.tagPrune(ctx, this.misc()));
+        return;
+      }
 
-      // notes
-      case 'notes-edit': {
-        const obj = this.commitAtPoint() ?? 'HEAD';
-        const msg = await this.prompt('Note text');
-        if (msg) await this.run(() => seqCmds.noteEdit(ctx, obj, msg), 'Note added');
+      // notes family ([lisp] magit-notes.el; editor handoff per [MAP:editor])
+      case 'notes-edit':
+        await this.run(async () => {
+          const obj = this.commitAtPoint() ?? 'HEAD';
+          await misc.notesEdit(this.misc(), argStr, obj);
+        });
         return;
-      }
-      case 'notes-remove': {
-        const obj = this.commitAtPoint() ?? 'HEAD';
-        await this.run(() => seqCmds.noteRemove(ctx, obj), 'Note removed');
+      case 'notes-remove':
+        await this.run(async () => {
+          const obj = this.commitAtPoint() ?? 'HEAD';
+          await misc.notesRemove(this.misc(), argStr, obj);
+        });
         return;
-      }
-      case 'notes-prune': await this.run(() => seqCmds.notesPrune(ctx)); return;
+      case 'notes-prune': return misc.notesPrune(ctx, this.misc(), argStr);
+      case 'notes-merge': return misc.notesMerge(this.misc(), argStr);
+      case 'notes-merge-commit': return void misc.notesMergeCommit(this.misc());
+      case 'notes-merge-abort': return void misc.notesMergeAbort(this.misc());
+      case 'notes-var-local-ref': return this.notesVar('core.notesRef', false);
+      case 'notes-var-local-display': return this.notesVar('notes.displayRef', false);
+      case 'notes-var-global-ref': return this.notesVar('core.notesRef', true);
+      case 'notes-var-global-display': return this.notesVar('notes.displayRef', true);
 
       // ignore
       case 'gitignore-topdir': case 'gitignore-subdir': case 'gitignore-gitdir': case 'gitignore-system': {
@@ -2453,7 +2542,7 @@ export class TuiApp {
         return;
       }
 
-      // worktree family
+      // worktree family ([lisp] magit-worktree.el)
       case 'worktree-checkout': case 'worktree-branch': {
         const dir = await this.prompt('Worktree directory');
         const b = dir ? await this.pickRef('Branch', true) : '';
@@ -2461,23 +2550,104 @@ export class TuiApp {
           const isBranch = this.repo.branches.some(br => br.name === b);
           const wargs = isBranch ? ['worktree', 'add', dir, b] : ['worktree', 'add', '-b', b, dir];
           await this.runStreaming('git', wargs);
+          // visit the new worktree's status like magit-diff-visit-directory
+          const abs = require('path').isAbsolute(dir) ? dir : require('path').join(ctx.repoRoot, dir);
+          if (require('fs').existsSync(abs)) {
+            await this.openForeignRepoStatus(abs);
+            this.statusMessage = `Status: ${b}`;
+            this.draw();
+          }
         }
         return;
       }
       case 'worktree-move': {
-        const list = ctx.run(['worktree', '--porcelain', 'list']).stdout.split('\n').filter(l => l.startsWith('worktree')).map(l => l.slice(9));
-        const wt = await this.pickFrom(list, 'Move which worktree');
-        const dest = wt ? await this.prompt('New location') : '';
-        if (wt && dest) await this.runStreaming('git', ['worktree', 'move', wt, dest]);
+        // default = worktree at point; primary excluded [lisp]
+        const wts = misc.listWorktrees(ctx).slice(1);
+        const def = this.worktreeAtPoint();
+        const picked = await this.pickFrom(wts.map(w => w.path), 'Move worktree',
+          def ? { fallbackDefault: wts.map(w => w.path).find(p => p === def) } : undefined);
+        if (!picked) return;
+        const dest = await this.prompt('Move worktree to: ');
+        if (!dest) return;
+        const absDest = require('path').isAbsolute(dest) ? dest : require('path').join(ctx.repoRoot, dest);
+        await this.run(async () => {
+          const r = await misc.worktreeMove(ctx, this.misc(), picked, absDest, this.startCwd);
+          if (r.movedTo) {
+            await this.openForeignRepoStatus(r.movedTo);
+            this.statusMessage = `Moved to ${r.movedTo}`;
+          } else this.statusMessage = `Moved ${picked} to ${absDest}`;
+        });
         return;
       }
       case 'worktree-delete': {
-        const list = ctx.run(['worktree', '--porcelain', 'list']).stdout.split('\n').filter(l => l.startsWith('worktree')).map(l => l.slice(9));
-        const wt = await this.pickFrom(list, 'Delete which worktree');
-        if (wt) await this.runStreaming('git', ['worktree', 'remove', wt]);
+        const wts = misc.listWorktrees(ctx).slice(1);
+        const def = this.worktreeAtPoint();
+        const paths = wts.map(w => w.path);
+        const picked = await this.pickFrom(paths, 'Delete worktree',
+          def && paths.includes(def) ? { fallbackDefault: def } : undefined);
+        if (!picked) return;
+        const entry = wts.find(w => w.path === picked)!;
+        const fsMod = require('fs');
+        await this.run(async () => {
+          const dirty = ctx.run(['-C', picked, 'status', '--porcelain']).stdout.trim() !== ''
+            || ctx.run(['-C', picked, 'ls-files', '--others', '--exclude-standard']).stdout.trim() !== '';
+          const delPlan = misc.worktreeDeletePlan(ctx, entry, dirty);
+          if (!delPlan) {
+            await this.runStreaming('git', ['worktree', 'prune']);
+            return;
+          }
+          const ok = await this.confirm(delPlan.prompt);
+          if (!ok) { this.statusMessage = 'Abort'; this.draw(); return; }
+          // [MAP:trash]: plain unlink is the port-wide default
+          fsMod.rmSync(picked, { recursive: true, force: true });
+          await this.runStreaming('git', ['worktree', 'prune']);
+          // cwd died with the deletion ⇒ reopen the primary status [lisp]
+          if (!fsMod.existsSync(this.startCwd)) {
+            await this.openForeignRepoStatus(ctx.repoRoot);
+          }
+          this.statusMessage = `${delPlan.verb === 'Trash' ? 'Trashed' : 'Deleted'} ${picked.split('/').filter(Boolean).pop()}`;
+        });
         return;
       }
-      case 'worktree-status': return this.showTextBuffer('Worktrees', ctx.run(['worktree', 'list']).stdout);
+      case 'worktree-status': {
+        // real status view of the worktree at point (else prompt) — not a
+        // text list; Dired fallback n/a-terminal
+        let wpath = this.worktreeAtPoint();
+        if (!wpath) {
+          const list = misc.listWorktrees(ctx).map(w => w.path);
+          wpath = await this.pickFrom(list, 'Visit worktree') ?? undefined;
+        }
+        if (!wpath) return;
+        if (require('path').resolve(wpath) === require('path').resolve(this.repoRoot)) {
+          this.views.raise(this.views.status);
+          this.draw();
+          return;
+        }
+        await this.openForeignRepoStatus(wpath);
+        return;
+      }
+
+      // submodule family (flows in commands/miscellaneous)
+      case 'submodule-add': return void this.run(() => misc.submoduleAdd(ctx, this.misc(), argStr));
+      case 'submodule-register':
+      case 'submodule-populate':
+      case 'submodule-update':
+      case 'submodule-sync':
+      case 'submodule-depopulate': {
+        const action = ({
+          'submodule-register': 'register',
+          'submodule-populate': 'populate',
+          'submodule-update': 'update',
+          'submodule-sync': 'synchronize',
+          'submodule-depopulate': 'depopulate',
+        } as const)[cmd];
+        return void this.run(() => misc.submoduleBulk(
+          ctx, this.misc(), action!, this.selectedModules(), argStr));
+      }
+      case 'submodule-remove':
+        return void this.run(() => misc.submoduleRemove(
+          ctx, this.misc(), this.selectedModules(), argStr));
+      case 'list-submodules': return this.showSubmoduleList();
 
       // bisect
       case 'bisect-start': return this.execCommand('bisect-start-prompt', args);
@@ -2686,11 +2856,45 @@ export class TuiApp {
         if (file) await this.run(() => ctx.runChecked(['bisect', 'replay', file]), 'Replayed');
         return;
       }
-      case 'log-merged': case 'log-index-wip': case 'log-worktree-wip':
-      case 'submodule-add': case 'list-submodules':
-      case 'submodule-register': case 'submodule-populate': case 'submodule-update': case 'submodule-sync':
-      case 'submodule-depopulate': case 'submodule-remove': case 'subtree-add': case 'subtree-add-commit':
-      case 'subtree-merge': case 'subtree-pull': case 'subtree-push': case 'subtree-split':
+      case 'log-merged': {
+        // log commits merging the former into the latter [lisp]
+        const commit = await this.prompt('Commit');
+        if (!commit) return;
+        const branch = await this.prompt('Merged into branch');
+        if (branch) return this.showLog([`${commit}..${branch}`, '--ancestry-path', '--merges']);
+        return;
+      }
+
+      // wip family ([MAP:wip]; flows in git/wip.ts)
+      case 'wip-commit': {
+        await this.run(() => wipOps.wipCommitExplicit(ctx));
+        this.statusMessage = 'Wip commit created';
+        this.draw();
+        return;
+      }
+      case 'toggle-wip-mode': {
+        const on = !wipOps.enabledP(ctx);
+        wipOps.setEnabled(ctx, on);
+        let snap = '';
+        if (on) { try { wipOps.wipCommit(ctx); snap = ' (snapshot taken)'; } catch { /* empty repo */ } }
+        this.statusMessage = `Wip mode ${on ? 'enabled' : 'disabled'}${snap}`;
+        this.draw();
+        return;
+      }
+      case 'log-index-wip':
+        return this.showLog([wipOps.indexRef(ctx)]);
+      case 'log-worktree-wip':
+        return this.showLog([wipOps.wtreeRef(ctx)]);
+      case 'wip-graph': {
+        // branch + both wip refs, --graph variant (magit-wip-graph analog)
+        const short = ctx.run(['symbolic-ref', '-q', '--short', 'HEAD']).stdout.trim()
+          || ctx.revParse('HEAD')?.slice(0, 7) || 'HEAD';
+        const refs = [short, wipOps.wtreeRef(ctx)];
+        const idx = wipOps.indexRef(ctx);
+        if (!refs.includes(idx)) refs.push(idx);
+        return this.showLog([...new Set(refs)], ['--graph']);
+      }
+
       // ---- Plain Patches (W) ----
       case 'patch-create':
         // dual-mode: first invoke opens the transient, c runs [lisp]
@@ -2804,6 +3008,62 @@ export class TuiApp {
         await this.run(() => ctx.runChecked(['am', '--abort']), 'Aborted am');
         return;
       }
+
+      // ---- subtree family ([lisp] magit-subtree.el) ----
+      case 'subtree-add': return void this.run(() => misc.subtreeAdd(ctx, this.misc(), argStr));
+      case 'subtree-add-commit': return void this.run(() => misc.subtreeAddCommit(ctx, this.misc(), argStr));
+      case 'subtree-merge': return void this.run(() => misc.subtreeMerge(ctx, this.misc(), argStr));
+      case 'subtree-pull': return void this.run(() => misc.subtreePull(ctx, this.misc(), argStr));
+      case 'subtree-push': return void this.run(() => misc.subtreePush(ctx, this.misc(), argStr));
+      case 'subtree-split': return void this.run(() => misc.subtreeSplit(ctx, this.misc(), argStr));
+
+      // ---- sparse checkout family (> prefix; cone mandatory [lisp]) ----
+      case 'sparse-enable': {
+        const idxArgs = argStr.filter(a => a === '--sparse-index');
+        await this.runStreaming('git', ['sparse-checkout', 'init', '--cone', ...idxArgs]);
+        return;
+      }
+      case 'sparse-set': return void this.run(() => misc.sparseSet(ctx, this.misc()));
+      case 'sparse-add': return void this.run(() => misc.sparseAdd(ctx, this.misc()));
+      case 'sparse-reapply': await this.runStreaming('git', ['sparse-checkout', 'reapply']); return;
+      case 'sparse-disable': await this.runStreaming('git', ['sparse-checkout', 'disable']); return;
+
+      // ---- bundle family (dispatch R; M-x-only upstream) ----
+      case 'bundle-create-run': {
+        await this.run(() => misc.bundleCreate(ctx, this.misc(), argStr));
+        return;
+      }
+      case 'bundle-create-tracked':
+        await this.run(() => misc.bundleCreateTracked(ctx, this.misc(), argStr));
+        return;
+      case 'bundle-update-tracked':
+        await this.run(() => misc.bundleUpdateTracked(ctx, this.misc()));
+        return;
+      case 'bundle-verify': {
+        // file default: bundle file at point, else prompted [lisp]
+        let file = this.fileAtPoint();
+        if (!file) file = await this.prompt('Verify bundle') || undefined;
+        else file = await this.prompt('Verify bundle', file);
+        if (!file) return;
+        await this.runStreaming('git', ['bundle', 'verify', ...argStr, file]);
+        return;
+      }
+      case 'bundle-list-heads': {
+        // file default = file at point (verify analog)
+        let file = this.fileAtPoint();
+        file = await this.prompt('List heads of bundle', file ?? undefined) || undefined;
+        if (!file) return;
+        await this.run(() => {
+          const out = misc.bundleListHeads(ctx, file!);
+          this.showTextBuffer(`Bundle ${require('path').basename(file!)}`, out.trim() || '(no refs)');
+          this.statusMessage = `Listed heads of ${file}`;
+        });
+        return;
+      }
+
+      // ---- Common Commands ----
+      case 'display-repository-buffer': return this.displayRepositoryBuffer();
+
       default:
         this.statusMessage = `command not implemented yet: ${cmd}`;
         return;
@@ -3101,6 +3361,12 @@ export class TuiApp {
     this.draw();
   }
 
+  // ---------- wip-mode snapshot triggers ([MAP:wip]) ----------
+  /** Silent best-effort wip snapshot; only fires while the mode is on. */
+  private wipTrigger(task: wipOps.WipTask): void {
+    misc.wipSnapshot(this.ctx, task);
+  }
+
   // ---------- at-point helpers ----------
   changeInfoAtPoint(): { file: string; kind: 'unstaged' | 'staged' | 'untracked' | 'unmerged'; hunkHeader?: string; hunkValue?: unknown } | undefined {
     const row = this.buffer.currentRow();
@@ -3162,8 +3428,9 @@ export class TuiApp {
     const linePatch = this.hunkRegionPatch();
     if (linePatch) {
       const flag = unstage ? '--reverse' : '--cached';
-      await this.run(() => this.ctx.runChecked(['apply', '--whitespace=nowarn', '--recount', '--unidiff-zero', flag, '-'], linePatch.patch),
+      const ok = await this.run(() => this.ctx.runChecked(['apply', '--whitespace=nowarn', '--recount', '--unidiff-zero', flag, '-'], linePatch.patch),
         unstage ? 'Unstaged lines' : 'Staged lines');
+      if (!unstage && ok) this.wipTrigger('stage');
       return;
     }
     const targets = this.targetSections(['hunk', 'file']);
@@ -3187,6 +3454,7 @@ export class TuiApp {
       }
       if (n > 0) {
         await this.refreshCurrentAndStatus();
+        if (!unstage) this.wipTrigger('stage');
         this.statusMessage = `${unstage ? 'Unstaged' : 'Staged'} ${n} section${n === 1 ? '' : 's'}`;
         this.draw();
         return;
@@ -3231,16 +3499,20 @@ export class TuiApp {
     if (at.kind === 'staged') { this.statusMessage = 'Already staged'; return; }
     if (at.kind === 'untracked') {
       // C-u stages the path only, recording an intent-to-add entry
-      if (intentToAdd) await this.run(() => this.ctx.runChecked(['add', '--intent-to-add', '--', at.file]), `Staged ${at.file} (path only)`);
-      else await this.run(() => stageFile(this.ctx, at.file), `Staged ${at.file}`);
+      const ok = intentToAdd
+        ? await this.run(() => this.ctx.runChecked(['add', '--intent-to-add', '--', at.file]), `Staged ${at.file} (path only)`)
+        : await this.run(() => stageFile(this.ctx, at.file), `Staged ${at.file}`);
+      if (ok) this.wipTrigger('stage');
       return;
     }
     if (at.hunkValue && this.hunkAtPoint()) {
       const hunk = this.hunkAtPoint();
-      await this.run(() => stageHunk(this.ctx, patchForHunk(hunk!)));
+      const ok = await this.run(() => stageHunk(this.ctx, patchForHunk(hunk!)));
+      if (ok) this.wipTrigger('stage');
       return;
     }
-    await this.run(() => stageFile(this.ctx, at.file), `Staged ${at.file}`);
+    const ok = await this.run(() => stageFile(this.ctx, at.file), `Staged ${at.file}`);
+    if (ok) this.wipTrigger('stage');
   }
 
   hunkAtPoint(): { diff: string; diffHeader: string; file: string } | undefined {
@@ -3323,10 +3595,12 @@ export class TuiApp {
         const ok = await this.gatedConfirm({ action: 'reverse', prompt: 'Reverse region' });
         if (!ok) return;
       }
+      if (reverse) this.wipTrigger('discard-lines');
       const flags = ['--whitespace=nowarn', '--recount', '--unidiff-zero',
         ...(reverse ? ['--reverse'] : []), ...(threeWay ? ['--3way'] : [])];
-      await this.run(() => this.ctx.runChecked(['apply', ...flags, '-'], linePatch.patch),
+      const ok = await this.run(() => this.ctx.runChecked(['apply', ...flags, '-'], linePatch.patch),
         reverse ? 'Reversed lines' : 'Applied lines');
+      if (!reverse && ok) this.wipTrigger('apply');
       return;
     }
     const targets = this.targetSections(['hunk']);
@@ -3341,6 +3615,7 @@ export class TuiApp {
         });
         if (!ok) return;
       }
+      if (reverse) this.wipTrigger('discard-hunks');
       for (const t of targets) {
         const v = t.value as { hunk?: { diff: string } };
         if (!v?.hunk) continue;
@@ -3349,6 +3624,7 @@ export class TuiApp {
         this.ctx.runChecked(['apply', ...flags, '-'], patchForHunk(v.hunk as never));
       }
       await this.refreshCurrentAndStatus();
+      if (!reverse) this.wipTrigger('apply');
       this.statusMessage = reverse ? 'Reversed' : 'Applied';
       this.draw();
       return;
@@ -3363,6 +3639,7 @@ export class TuiApp {
       prompt: `Reverse changes in "${at.file}"`,
     });
     if (!okFile) return;
+    this.wipTrigger(reverse ? 'discard-file' : 'apply');
     await this.run(async () => {
       const diff = at.kind === 'staged'
         ? this.ctx.run(['diff', '--cached', '--no-color', '--', at.file]).stdout
@@ -3377,6 +3654,7 @@ export class TuiApp {
     if (linePatch) {
       const ok = await this.gatedConfirm({ action: 'discard', prompt: 'Discard region' });
       if (!ok) return;
+      this.wipTrigger('discard-lines');
       await this.run(() => this.ctx.runChecked(
         ['apply', '--whitespace=nowarn', '--recount', '--unidiff-zero', '--reverse', '-'], linePatch.patch),
         'Discarded lines');
@@ -3386,7 +3664,8 @@ export class TuiApp {
     const buf = this.buffer;
     if (buf.hasRegion()) {
       const sel = buf.siblingSectionsInRegion();
-      if ('sections' in sel && sel.sections.length > 1 && sel.sections.every(s => s.type === 'file')) {
+      if ('sections' in sel && sel.sections.length > 1
+        && sel.sections.every(s => s.type === 'file' || s.type === 'untracked-file')) {
         const files = sel.sections.map(s => (s.value as { change?: MagitChangeLike }).change?.file ?? '');
         const ok = await this.gatedConfirm({
           action: 'discard',
@@ -3395,6 +3674,7 @@ export class TuiApp {
           items: files.filter(Boolean),
         });
         if (!ok) return;
+        this.wipTrigger('discard-file');
         for (const f of files) discardFile(this.ctx, f);
         await this.refreshCurrentAndStatus();
         this.draw();
@@ -3412,6 +3692,7 @@ export class TuiApp {
         items: hunks.map(() => ''),
       });
       if (!ok) return;
+      this.wipTrigger('discard-hunks');
       await this.run(async () => {
         for (const t of hunks) {
           const v = t.value as { hunk?: { diff: string } };
@@ -3431,6 +3712,7 @@ export class TuiApp {
         { key: 't', label: 'heirs/lower' },
       ]) as 'o' | 'b' | 't' | undefined;
       if (!side) return;
+      this.wipTrigger('keep-unmerged-side');
       await this.run(() => keepUnmergedSide(this.ctx, at.file, side), `Kept ${side === 'o' ? 'ours' : side === 'b' ? 'base' : 'theirs'}`);
       return;
     }
@@ -3441,6 +3723,7 @@ export class TuiApp {
         : { action: 'discard', prompt: at.hunkValue ? 'Discard hunk' : `Discard unstaged changes in "${at.file}"` };
       const ok = await this.gatedConfirm(req);
       if (!ok) return;
+      this.wipTrigger(isUntracked ? 'discard-file' : 'discard-hunks');
       if (isUntracked) {
         await this.run(() => this.ctx.runChecked(['clean', '-f', '--', at.file]), `Deleted ${at.file}`);
         return;
@@ -3453,6 +3736,7 @@ export class TuiApp {
     const action = at.kind === 'untracked' ? 'delete' : 'discard';
     const ok = await this.gatedConfirm({ action, prompt: `${verb} "${at.file}"` });
     if (!ok) return;
+    this.wipTrigger('discard-file');
     if (at.kind === 'untracked') {
       await this.run(() => this.ctx.runChecked(['clean', '-f', '--', at.file]), `Deleted ${at.file}`);
       return;
@@ -3558,7 +3842,7 @@ export class TuiApp {
 
   /** Index stage-0 blob when present, else the HEAD blob (visit fallback). */
   private indexBlobOrHead(file: string): string {
-    const e = this.ctx.run(['cat-file', '-e', `${file}`]);
+    const e = this.ctx.run(['cat-file', '-e', `:${file}`]);
     return e.code === 0 ? `:${file}` : `HEAD:${file}`;
   }
 
@@ -3745,7 +4029,9 @@ export class TuiApp {
   }
 
   private openBlobInto(b: MagitBuffer, rev: string, file: string): void {
-    const r = this.ctx.run(['show', `${rev}:${file}`]);
+    // `:path` is Git's index-object spelling and already includes FILE.
+    const object = rev.startsWith(':') ? rev : `${rev}:${file}`;
+    const r = this.ctx.run(['show', object]);
     const text = r.code === 0 ? r.stdout : `(cannot read ${rev}:${file})`;
     setTextLines(b, text.split('\n'), 'blob');
     b.meta.rev = rev;
@@ -3764,7 +4050,10 @@ export class TuiApp {
     const r = this.ctx.run(['rev-list', '--all', '--', file]);
     if (r.code !== 0 || !r.stdout.trim()) { this.statusMessage = 'No blob history'; this.draw(); return; }
     const history = r.stdout.trim().split('\n');
-    let idx = history.findIndex(h => rev.includes(h) || h.startsWith(rev.replace(/^:/, '')));
+    const baseRev = rev.startsWith(':') ? undefined : rev.split(':', 1)[0];
+    const fullRev = baseRev ? this.ctx.revParse(baseRev) : undefined;
+    let idx = fullRev ? history.findIndex(h => h === fullRev) : -1;
+    if (idx < 0 && baseRev) idx = history.findIndex(h => h.startsWith(baseRev));
     if (rev.startsWith(':')) idx = 0; // index pseudo-rev sits at the top
     const nextIdx = older ? idx + 1 : idx - 1;
     if (nextIdx < 0) { this.statusMessage = 'No newer blob'; this.draw(); return; }
@@ -4235,6 +4524,122 @@ export class TuiApp {
     this.draw();
   }
 
+  /** `o l` — populated-module list buffer (magit-list-submodules port).
+   * Columns mirror magit-submodule-list-columns' readable set: Path,
+   * Branch, Version, URL; the repolist count columns are omitted. */
+  showSubmoduleList(): void {
+    const rows = submoduleOps.listRows(this.ctx);
+    const spec: ViewSpec = { mode: 'submodule-list', value: 'Modules' };
+    const b = new MagitBuffer({ name: 'submodule-list', title: 'Modules' }, bufferName(spec, this.repoRoot, new Set()));
+    b.repoRoot = this.repoRoot;
+    b.meta.kind = 'text';
+    const root = new Section('root');
+    if (rows.length === 0) {
+      const empty = new Section('submodule-list-empty', '(no populated submodules)');
+      root.addSection(empty);
+    } else {
+      const width = (col: string[], header: string) =>
+        Math.max(header.length, ...col.map(c => c.length));
+      const paths = rows.map(r => r.path);
+      const branches = rows.map(r => r.branch ?? '-');
+      const versions = rows.map(r => r.version ?? '');
+      const urls = rows.map(r => r.url ?? '');
+      const wPath = width(paths, 'Path');
+      const wBranch = width(branches, 'Branch');
+      const header = new Section('submodule-list-header',
+        `${'Path'.padEnd(wPath)}  ${'Branch'.padEnd(wBranch)}  ${'Version'.padEnd(width(versions, 'Version'))}  URL`);
+      header.hookName = 'magit-submodule-list-columns';
+      root.addSection(header);
+      for (let i = 0; i < rows.length; i++) {
+        const line = `${paths[i]!.padEnd(wPath)}  ${branches[i]!.padEnd(wBranch)}  ${versions[i]!.padEnd(width(versions, 'Version'))}  ${urls[i]}`;
+        const sec = new Section('module', line, { path: paths[i] });
+        sec.hookName = 'magit-insert-module';
+        root.addSection(sec);
+      }
+    }
+    b.setRoot(root);
+    this.openViewBuffer(b);
+  }
+
+  // ---------- copy commands ([MAP:clipboard]) ----------
+
+  /** Revision stack fed by C-w/M-w; consumed by revision-jumping flows. */
+  revisionStack: Array<{ rev: string; repoRoot: string }> = [];
+
+  /**
+   * C-w — copy the section value (commits/branches/tags also push the
+   * revision stack); an active region copies its text verbatim
+   * (kill-ring-save analog); C-u + region inside a hunk strips the diff
+   * marker and keeps only the added lines (the removed-line variant would
+   * need a negative prefix, which the port lacks — recorded divergence).
+   */
+  async copySectionValue(cus: number): Promise<void> {
+    const buf = this.buffer;
+    let text: string | undefined;
+    if (buf.hasRegion()) {
+      const range = buf.regionRange()!;
+      const inHunk = enclosingSectionOfType(buf.rows[range.from]!, ['hunk']);
+      if (cus > 0 && inHunk) {
+        text = buf.rows.slice(range.from, range.to + 1)
+          .filter(r => r.text.startsWith('+'))
+          .map(r => r.text.slice(1).replace(/\n$/, ''))
+          .filter(l => l !== '')
+          .join('\n');
+      } else {
+        text = buf.rows.slice(range.from, range.to + 1)
+          .map(r => r.text.replace(/\n$/, '')).join('\n');
+      }
+    }
+    if (text === undefined) {
+      const row = buf.currentRow();
+      const sec = row && enclosingSectionOfType(row, ['commit', 'branch', 'tag', 'file', 'stash']);
+      let rev = sec ? this.sectionRev(sec) : undefined;
+      // status-hub commit lists are plain lines; commitAtPoint's hash
+      // fallback still resolves them
+      if (!rev) {
+        const hash = this.commitAtPoint();
+        if (hash && row && /\b[0-9a-f]{7,40}\b/.test(row.text)) {
+          rev = hash;
+        }
+      }
+      if (rev) {
+        // branch/tag + prefix arg ⇒ tip revision instead of name [lisp]
+        const out = cus > 0 ? this.ctx.revParse(rev) ?? rev : rev;
+        this.revisionStack.push({ rev: this.ctx.revParse(out) ?? out, repoRoot: this.repoRoot });
+        text = out;
+      } else {
+        text = row?.text.trim() || undefined;
+      }
+    }
+    if (!text) { this.statusMessage = 'Nothing at point to copy'; this.draw(); return; }
+    const ok = clipboard.writeClipboard(this.ctx, text);
+    const shown = text.length > 40 ? `${text.slice(0, 40)}…` : text;
+    this.statusMessage = ok ? `Copied ${shown}` : `Copy disabled (tsmagit.clipboard-osc52): ${shown}`;
+    this.draw();
+  }
+
+  /** M-w — copy the buffer's revision (+ revision stack push) [MAP:clipboard]. */
+  copyBufferRevision(): void {
+    const buf = this.buffer;
+    const candidates = [
+      buf.meta.lockedValue as string | undefined,
+      (buf.meta.revs as string[] | undefined)?.[1],
+      (buf.meta.args as string[] | undefined)?.[0],
+    ];
+    let rev = candidates.find(c => typeof c === 'string' && c.length > 0);
+    if (!rev) {
+      const hash = this.commitAtPoint();
+      rev = hash ? this.ctx.revParse(hash) ?? hash : undefined;
+    }
+    if (!rev) { this.statusMessage = 'This buffer has no revision'; this.draw(); return; }
+    const full = this.ctx.revParse(rev) ?? rev;
+    this.revisionStack.push({ rev: full, repoRoot: this.repoRoot });
+    const ok = clipboard.writeClipboard(this.ctx, full);
+    this.statusMessage = ok ? `Copied revision ${full.slice(0, 7)}`
+      : `Copy disabled (tsmagit.clipboard-osc52): ${full.slice(0, 7)}`;
+    this.draw();
+  }
+
   // ---------- selection helpers (completion contract, [MAP:completion]) ----------
   async pickRef(prompt: string, includeHEAD = false, remotesOnly = false, upstreamFirst = false): Promise<string | undefined> {
     const items: string[] = [];
@@ -4277,6 +4682,77 @@ export class TuiApp {
     const picked = await this.pickFrom(labels, prompt, { fallbackDefault: labels[0] });
     if (!picked) return undefined;
     return hashes[labels.indexOf(picked)];
+  }
+
+  /** Tag name at point (tag-delete default [lisp]). */
+  tagAtPoint(): string | undefined {
+    const row = this.buffer.currentRow();
+    if (!row) return undefined;
+    const sec = enclosingSectionOfType(row, ['tag']);
+    return (sec?.value as { ref?: { name?: string } } | undefined)?.ref?.name;
+  }
+
+  /** Worktree path at point (worktree move/delete/status default). */
+  worktreeAtPoint(): string | undefined {
+    const row = this.buffer.currentRow();
+    if (!row) return undefined;
+    const sec = enclosingSectionOfType(row, ['worktree']);
+    return (sec?.value as { path?: string } | undefined)?.path;
+  }
+
+  /**
+   * Module selection dwim ([lisp]): region-selected modules → them; module
+   * at point → that; else undefined (the flow prompts; C-u ⇒ all suitable).
+   */
+  selectedModules(): string[] | undefined {
+    const buf = this.buffer;
+    if (buf.hasRegion()) {
+      const sel = buf.siblingSectionsInRegion();
+      if ('sections' in sel && sel.sections.length > 0 && sel.sections.every(s => s.type === 'module')) {
+        const mods = sel.sections.map(s => (s.value as { path?: string })?.path ?? '').filter(Boolean);
+        if (mods.length) return mods;
+      }
+    }
+    const row = buf.currentRow();
+    const sec = row && enclosingSectionOfType(row, ['module']);
+    const p = (sec?.value as { path?: string } | undefined)?.path;
+    return p ? [p] : undefined;
+  }
+
+  /** File at point for bundle verify/list-heads defaults. */
+  fileAtPoint(): string | undefined {
+    const change = this.changeInfoAtPoint()?.file;
+    if (change) return change;
+    const b = this.buffer;
+    if (b.meta.kind === 'blob') return String(b.meta.file ?? '') || undefined;
+    const row = b.currentRow();
+    const m = row ? /([\w./-]+\.(?:bundle|pack))/.exec(row.text) : undefined;
+    return m?.[1];
+  }
+
+  /** Notes transient variable infixes (c/C/d/D). */
+  private async notesVar(variable: string, globalScope: boolean): Promise<void> {
+    await this.run(() => misc.notesSetVariable(this.ctx, this.misc(), variable, globalScope));
+  }
+
+  /**
+   * J — display any existing Magit buffer of the current repository without
+   * refreshing (magit-display-repository-buffer port).
+   */
+  displayRepositoryBuffer(): void {
+    const mine = this.views.all.filter(b => b.repoRoot === this.repoRoot || b === this.views.status);
+    const names = mine.map(b => b.name);
+    const unique = [...new Set(names)];
+    this.pickFrom(unique, 'Display magit buffer', { fallbackDefault: unique.find(n => n.startsWith('*magit*')) })
+      .then(picked => {
+        if (!picked) return;
+        const target = mine.find(b => b.name === picked);
+        if (target) {
+          if (target === this.views.status && this.buffer === target) return void this.draw();
+          this.views.raise(target);
+        }
+        this.draw();
+      });
   }
 
   pushRemoteName(): string | undefined {

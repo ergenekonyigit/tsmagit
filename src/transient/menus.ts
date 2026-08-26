@@ -15,6 +15,12 @@ export interface TransientEnv {
   bisectInProgress: boolean;
   /** magit-pull-or-fetch opt-in merged popup. */
   pullOrFetch: boolean;
+  /** Notes merge in progress (.git/NOTES_MERGE_WORKTREE) swaps T groups. */
+  notesMerging: boolean;
+  /** Wip mode state gates the log popup's Wiplog group [MAP:wip]. */
+  wipMode: boolean;
+  /** Sparse-checkout enabled state gates the > prefix groups. */
+  sparseEnabled: boolean;
 }
 
 const m = (name: string, title: string, groups: Menu['groups'], extra?: Partial<Menu>): Menu =>
@@ -45,6 +51,7 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
         { kind: 'command', key: 'G', description: 'Refresh all buffers', command: 'refresh-all' },
         { kind: 'submenu', key: 'i', description: 'Ignore', menu: 'ignore' },
         { kind: 'command', key: 'I', description: 'Init', command: 'init' },
+        { kind: 'command', key: 'J', description: 'Display buffer', command: 'display-repository-buffer' },
         { kind: 'submenu', key: 'l', description: 'Logging', menu: 'log' },
         { kind: 'submenu', key: 'L', description: 'Log (change)', menu: 'log-refresh' },
         { kind: 'submenu', key: 'm', description: 'Merging', menu: 'merge' },
@@ -52,6 +59,9 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
         { kind: 'submenu', key: 'o', description: 'Submodules', menu: 'submodule' },
         { kind: 'submenu', key: 'O', description: 'Subtrees', menu: 'subtree' },
         { kind: 'submenu', key: 'P', description: 'Pushing', menu: 'push' },
+        // Port-added binding (upstream is M-x only; decision recorded in the
+        // issue 16 addendum) — bundle has no key anywhere in 4.7.0 lisp.
+        { kind: 'submenu', key: 'R', description: 'Bundle', menu: 'bundle' },
         { kind: 'submenu', key: 'r', description: 'Rebasing', menu: 'rebase' },
         { kind: 'submenu', key: 't', description: 'Tagging', menu: 'tag' },
         { kind: 'submenu', key: 'T', description: 'Notes', menu: 'notes' },
@@ -422,6 +432,19 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
         { kind: 'command', key: 'o', description: 'other revs', command: 'log-other' },
       ],
     },
+    {
+      // Wiplog group, shown only while wip mode is on ([lisp] :if-non-nil
+      // magit-wip-mode; [MAP:wip]). G (branch + wip refs --graph variant)
+      // is a port-added binding for M-x magit-wip-graph.
+      columns: 2,
+      title: 'Wiplog',
+      when: () => env.wipMode,
+      bindings: [
+        { kind: 'command', key: 'i', description: 'index', command: 'log-index-wip' },
+        { kind: 'command', key: 'w', description: 'worktree', command: 'log-worktree-wip' },
+        { kind: 'command', key: 'G', description: 'graph branch + wip refs', command: 'wip-graph' },
+      ],
+    },
   ], { incompatible: [['--merges', '--no-merges']] });
 
   menus['log-refresh'] = m('log-refresh', 'Change log arguments', [
@@ -576,7 +599,11 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
         { kind: 'command', key: 'Z', description: 'snapshot both', command: 'snapshot-both' },
         { kind: 'command', key: 'I', description: 'snapshot index', command: 'snapshot-index' },
         { kind: 'command', key: 'W', description: 'snapshot worktree', command: 'snapshot-worktree' },
-        { kind: 'command', key: 'r', description: 'wip commit', command: 'snapshot-wip' },
+        // z r = magit-wip-commit ([lisp] magit-stash.el); the stash-snapshot
+        // that lived here before M5 was removed (issue 16 addendum #3).
+        { kind: 'command', key: 'r', description: 'wip commit', command: 'wip-commit' },
+        // Port-added binding for M-x magit-wip-mode (no upstream key).
+        { kind: 'command', key: 'm', description: 'Toggle wip mode', command: 'toggle-wip-mode' },
         { kind: 'command', key: 'a', description: 'Apply', command: 'stash-apply' },
         { kind: 'command', key: 'p', description: 'Pop', command: 'stash-pop' },
         { kind: 'command', key: 'k', description: 'Drop', command: 'stash-drop' },
@@ -641,6 +668,17 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
   menus['tag'] = m('tag', 'Tags', [
     {
       columns: 1,
+      title: 'Arguments',
+      bindings: [
+        { kind: 'argument', key: '-f', description: 'Force', arg: '--force' },
+        { kind: 'argument', key: '-e', description: 'Edit message', arg: '--edit' },
+        { kind: 'argument', key: '-a', description: 'Annotate', arg: '--annotate' },
+        { kind: 'argument', key: '-s', description: 'Sign', arg: '--sign' },
+        { kind: 'option', key: '-u', description: 'Sign as', arg: '--local-user=' },
+      ],
+    },
+    {
+      columns: 2,
       bindings: [
         { kind: 'command', key: 't', description: 'Create tag', command: 'tag-create' },
         { kind: 'command', key: 'r', description: 'Create release tag', command: 'tag-release' },
@@ -650,14 +688,69 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
     },
   ]);
 
-  // ---- T: notes — magit-notes ----
+  // ---- T: notes — magit-notes (groups swap while a notes merge runs) ----
+  const notesMerging = () => env.notesMerging;
   menus['notes'] = m('notes', 'Notes', [
     {
       columns: 1,
+      title: 'Configure local settings',
+      when: () => !notesMerging(),
       bindings: [
-        { kind: 'command', key: 'T', description: 'Edit note (on commit at point)', command: 'notes-edit' },
-        { kind: 'command', key: 'r', description: 'Remove note', command: 'notes-remove' },
-        { kind: 'command', key: 'p', description: 'Prune notes', command: 'notes-prune' },
+        { kind: 'command', key: 'c', description: 'core.notesRef', command: 'notes-var-local-ref' },
+        { kind: 'command', key: 'd', description: 'notes.displayRef', command: 'notes-var-local-display' },
+      ],
+    },
+    {
+      columns: 1,
+      title: 'Configure global settings',
+      when: () => !notesMerging(),
+      bindings: [
+        { kind: 'command', key: 'C', description: 'core.notesRef', command: 'notes-var-global-ref' },
+        { kind: 'command', key: 'D', description: 'notes.displayRef', command: 'notes-var-global-display' },
+      ],
+    },
+    {
+      columns: 1,
+      title: 'Arguments for prune',
+      when: () => !notesMerging(),
+      bindings: [
+        { kind: 'argument', key: '-n', description: 'Dry run', arg: '--dry-run' },
+      ],
+    },
+    {
+      columns: 1,
+      title: 'Arguments for edit and remove',
+      when: () => !notesMerging(),
+      bindings: [
+        { kind: 'option', key: '-r', description: 'Manipulate ref', arg: '--ref=' },
+      ],
+    },
+    {
+      columns: 1,
+      title: 'Arguments for merge',
+      when: () => !notesMerging(),
+      bindings: [
+        { kind: 'option', key: '-s', description: 'Merge strategy', arg: '--strategy=' },
+      ],
+    },
+    {
+      columns: 1,
+      title: 'Actions',
+      when: () => !notesMerging(),
+      bindings: [
+        { kind: 'command', key: 'T', description: 'Edit', command: 'notes-edit' },
+        { kind: 'command', key: 'r', description: 'Remove', command: 'notes-remove' },
+        { kind: 'command', key: 'm', description: 'Merge', command: 'notes-merge' },
+        { kind: 'command', key: 'p', description: 'Prune', command: 'notes-prune' },
+      ],
+    },
+    {
+      columns: 1,
+      title: 'Actions',
+      when: notesMerging,
+      bindings: [
+        { kind: 'command', key: 'c', description: 'Commit merge', command: 'notes-merge-commit' },
+        { kind: 'command', key: 'a', description: 'Abort merge', command: 'notes-merge-abort' },
       ],
     },
   ]);
@@ -916,12 +1009,26 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
   ]);
 
   // ---- o/O: submodule/subtree ----
+  // [lisp] infix set is manual-omitted; adopted as spec per the inventory.
   menus['submodule'] = m('submodule', 'Submodules', [
+    {
+      columns: 2,
+      title: 'Arguments',
+      bindings: [
+        { kind: 'argument', key: '-f', description: 'Force', arg: '--force' },
+        { kind: 'argument', key: '-r', description: 'Recursive', arg: '--recursive' },
+        { kind: 'argument', key: '-N', description: 'Do not fetch', arg: '--no-fetch' },
+        { kind: 'argument', key: '-C', description: 'Checkout tip', arg: '--checkout' },
+        { kind: 'argument', key: '-R', description: 'Rebase onto tip', arg: '--rebase' },
+        { kind: 'argument', key: '-M', description: 'Merge tip', arg: '--merge' },
+        { kind: 'argument', key: '-U', description: 'Use upstream tip', arg: '--remote' },
+      ],
+    },
     {
       columns: 2,
       bindings: [
         { kind: 'command', key: 'a', description: 'Add', command: 'submodule-add' },
-        { kind: 'command', key: 'f', description: 'Fetch modules', command: 'fetch-modules' },
+        { kind: 'submenu', key: 'f', description: 'Fetch modules', menu: 'fetch-modules' },
         { kind: 'command', key: 'l', description: 'List modules', command: 'list-submodules' },
         { kind: 'command', key: 'r', description: 'Register modules', command: 'submodule-register' },
         { kind: 'command', key: 'p', description: 'Populate modules', command: 'submodule-populate' },
@@ -945,6 +1052,16 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
   menus['subtree-import'] = m('subtree-import', 'Import subtree', [
     {
       columns: 1,
+      title: 'Arguments',
+      bindings: [
+        { kind: 'option', key: '-P', description: 'Prefix', arg: '--prefix=' },
+        { kind: 'option', key: '-m', description: 'Message', arg: '--message=' },
+        { kind: 'argument', key: '-s', description: 'Squash', arg: '--squash' },
+      ],
+    },
+    {
+      columns: 1,
+      title: 'Subtree import actions',
       bindings: [
         { kind: 'command', key: 'a', description: 'Add repository as subtree', command: 'subtree-add' },
         { kind: 'command', key: 'c', description: 'Add single commit as subtree', command: 'subtree-add-commit' },
@@ -956,9 +1073,87 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
   menus['subtree-export'] = m('subtree-export', 'Export subtree', [
     {
       columns: 1,
+      title: 'Arguments',
+      bindings: [
+        { kind: 'option', key: '-P', description: 'Prefix', arg: '--prefix=' },
+        { kind: 'option', key: '-a', description: 'Annotate', arg: '--annotate=' },
+        { kind: 'option', key: '-b', description: 'Branch', arg: '--branch=' },
+        { kind: 'option', key: '-o', description: 'Onto', arg: '--onto=' },
+        { kind: 'argument', key: '-i', description: 'Ignore joins', arg: '--ignore-joins' },
+        { kind: 'argument', key: '-j', description: 'Rejoin', arg: '--rejoin' },
+      ],
+    },
+    {
+      columns: 1,
+      title: 'Subtree export actions',
       bindings: [
         { kind: 'command', key: 'p', description: 'Push subtree to remote', command: 'subtree-push' },
         { kind: 'command', key: 's', description: 'Extract subtree as its own project branch', command: 'subtree-split' },
+      ],
+    },
+  ]);
+
+  // ---- > : sparse checkout — magit-sparse-checkout (cone mandatory) ----
+  // Bound as a direct mode-map key like lisp; suffix visibility gates on the
+  // enabled state ([MAP:transient] predicate surface).
+  const sparseOn = () => env.sparseEnabled;
+  menus['sparse'] = m('sparse', 'Sparse checkout', [
+    {
+      columns: 1,
+      title: 'Arguments for enabling',
+      when: () => !sparseOn(),
+      bindings: [
+        { kind: 'argument', key: '-i', description: 'Use sparse index', arg: '--sparse-index' },
+      ],
+    },
+    {
+      columns: 1,
+      title: 'Actions',
+      bindings: [
+        { kind: 'command', key: 'e', description: 'Enable sparse checkout', command: 'sparse-enable', when: () => !sparseOn() },
+        { kind: 'command', key: 'd', description: 'Disable sparse checkout', command: 'sparse-disable', when: sparseOn },
+        { kind: 'command', key: 'r', description: 'Reapply rules', command: 'sparse-reapply', when: sparseOn },
+        { kind: 'command', key: 's', description: 'Set directories', command: 'sparse-set' },
+        { kind: 'command', key: 'a', description: 'Add directories', command: 'sparse-add' },
+      ],
+    },
+  ]);
+
+  // ---- R: bundle — magit-bundle (M-x only upstream; dispatch binding is a
+  // recorded port addition). c is dual-mode like W c. ----
+  menus['bundle'] = m('bundle', 'Bundle', [
+    {
+      columns: 1,
+      bindings: [
+        { kind: 'submenu', key: 'c', description: 'create', menu: 'bundle-create' },
+        { kind: 'command', key: 'v', description: 'verify', command: 'bundle-verify' },
+        { kind: 'command', key: 'l', description: 'list-heads', command: 'bundle-list-heads' },
+      ],
+    },
+  ]);
+  menus['bundle-create'] = m('bundle-create', 'Create bundle', [
+    {
+      columns: 1,
+      title: 'Arguments',
+      bindings: [
+        { kind: 'argument', key: '-a', description: 'Include all refs', arg: '--all' },
+        { kind: 'option', key: '-b', description: 'Include branches', arg: '--branches=' },
+        { kind: 'option', key: '-t', description: 'Include tags', arg: '--tags=' },
+        { kind: 'option', key: '-r', description: 'Include remotes', arg: '--remotes=' },
+        { kind: 'option', key: '-g', description: 'Include refs', arg: '--glob=' },
+        { kind: 'option', key: '-e', description: 'Exclude refs', arg: '--exclude=' },
+        { kind: 'option', key: '-n', description: 'Limit number of commits', arg: '-n' },
+        { kind: 'option', key: '=s', description: 'Limit to commits since', arg: '--since=' },
+        { kind: 'option', key: '=u', description: 'Limit to commits until', arg: '--until=' },
+      ],
+    },
+    {
+      columns: 1,
+      title: 'Actions',
+      bindings: [
+        { kind: 'command', key: 'c', description: 'create regular bundle', command: 'bundle-create-run' },
+        { kind: 'command', key: 't', description: 'create tracked bundle', command: 'bundle-create-tracked' },
+        { kind: 'command', key: 'u', description: 'update tracked bundle', command: 'bundle-update-tracked' },
       ],
     },
   ]);

@@ -77,6 +77,8 @@ describe('E2E: worktree add/list/remove', () => {
     const list = g(root, 'worktree list');
     expect(list).toContain(wtDir);
     (app as unknown as { pickFrom: () => Promise<string | undefined> }).pickFrom = async () => wtDir;
+    // M5: delete confirms lisp-style ("Delete worktree "x"? ")
+    (app as unknown as { confirm: () => Promise<boolean> }).confirm = async () => true;
     await app.execCommand('worktree-delete', []);
     expect(g(root, 'worktree list')).not.toContain(wtDir);
   });
@@ -97,12 +99,19 @@ describe('E2E: ignore pattern', () => {
 });
 
 describe('E2E: notes', () => {
+  // M5: note text composes in $EDITOR ([MAP:editor]), not via a prompt
   it('add and read a note on HEAD', async () => {
     const root = makeRepo('note', 1);
     const app = new TuiApp(root);
     await app.refresh();
-    (app as unknown as { prompt: () => Promise<string> }).prompt = async () => 'review note here';
-    await app.execCommand('notes-edit', []);
+    const ed = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tsmagit-note-')), 'ed.sh');
+    fs.writeFileSync(ed, '#!/bin/sh\nprintf "review note here\\n" > "$1"\n', { mode: 0o755 });
+    process.env.GIT_EDITOR = ed;
+    try {
+      await app.execCommand('notes-edit', []);
+    } finally {
+      delete process.env.GIT_EDITOR;
+    }
     const note = g(root, 'notes show HEAD');
     expect(note).toContain('review note here');
   });

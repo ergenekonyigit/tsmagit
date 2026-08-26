@@ -124,6 +124,13 @@ export interface ModuleInfo {
   describe?: string;
 }
 
+/** Worktree row for the status hook (magit-insert-worktrees analog). */
+export interface WorktreeInfo {
+  path: string;
+  branch?: string;
+  detached: boolean;
+}
+
 export interface MagitRepository {
   root: string;
   HEAD?: MagitBranch;
@@ -138,6 +145,8 @@ export interface MagitRepository {
   rebasingState?: MagitRebasingState;
   amState?: MagitAmState;
   modules?: ModuleInfo[];
+  /** Present when more than one worktree exists (hook inserts only then). */
+  worktrees?: WorktreeInfo[];
   /** hash -> cherry marker ('+' unmatched / '-' patch-id equivalent). */
   cherryMarkers?: Record<string, '+' | '-'>;
   mergingState?: MagitMergingState;

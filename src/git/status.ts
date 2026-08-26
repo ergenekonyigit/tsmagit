@@ -7,7 +7,7 @@ import { GitTextUtils } from './textUtils';
 import {
   MagitRepository, MagitBranch, MagitChange, Ref, RefType, Stash,
   MagitRemote, Commit, ChangeStatus, MagitCommitList, MagitUpstreamRef,
-  MagitAmState, ModuleInfo
+  MagitAmState, ModuleInfo, WorktreeInfo
 } from './models';
 
 const maxCommitsAheadBehind = 50;
@@ -402,6 +402,25 @@ export async function internalMagitStatus(root: string, opts: StatusOptions = {}
   }
   repo.bisectState = await bisectingStatus(root);
   repo.modules = await moduleInfos(root);
+
+  // worktrees (magit-insert-worktrees analog; hook inserts only when >1)
+  try {
+    const wt = await gitRun(root, ['worktree', 'list', '--porcelain']);
+    const infos: WorktreeInfo[] = [];
+    let cur: WorktreeInfo | undefined;
+    for (const line of wt.stdout.split('\n')) {
+      if (line.startsWith('worktree ')) {
+        if (cur) infos.push(cur);
+        cur = { path: line.slice('worktree '.length), detached: false };
+      } else if (line.startsWith('branch ') && cur) {
+        cur.branch = line.slice(7).trim().replace(/^refs\/heads\//, '');
+      } else if (line === 'detached' && cur) {
+        cur.detached = true;
+      }
+    }
+    if (cur) infos.push(cur);
+    if (infos.length > 1) repo.worktrees = infos;
+  } catch { /* keep undefined */ }
 
   // cherry markers for the status log sections (patch-id equivalence)
   if (repo.HEAD?.upstream && repo.unpushedCommits.length > 0) {

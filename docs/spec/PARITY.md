@@ -27,10 +27,10 @@ Counts below are hand-maintained and mechanically checkable per file:
 | Inspecting         | [inspecting.md](inspecting.md)                              | 17          | 11      | 0       | 1         |
 | Manipulating       | [manipulating.md](manipulating.md)                          | 18          | 0       | 0       | 1         |
 | Transferring       | [transferring.md](transferring.md)                          | 7           | 0       | 0       | 0         |
-| Miscellaneous      | [miscellaneous.md](miscellaneous.md)                        | 0           | 3       | 10      | 0         |
+| Miscellaneous      | [miscellaneous.md](miscellaneous.md)                        | 11          | 0       | 0       | 2         |
 | Customizing        | [customizing.md](customizing.md)                            | 1           | 2       | 0       | 1         |
 | Plumbing           | [plumbing.md](plumbing.md)                                  | 0           | 3       | 1       | 4         |
-| **Total**          |                                                             | **65**      | **21**  | **11**   | **12**   |
+| **Total**          |                                                             | **76**      | **18**  | **1**    | **14**   |
 
 Review: signed off 2026-08-23, protocol v1
 

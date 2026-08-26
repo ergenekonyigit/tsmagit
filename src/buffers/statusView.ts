@@ -268,6 +268,22 @@ export const STATUS_SECTION_HOOKS: StatusSectionHook[] = [
     },
   },
   {
+    name: 'magit-insert-worktrees',
+    insert: repo => {
+      // inserts nothing when only one worktree exists [lisp]
+      if (repo.worktrees === undefined || repo.worktrees.length <= 1) return undefined;
+      const s = new Section('worktrees', 'Worktrees:');
+      s.hookName = 'magit-insert-worktrees';
+      for (const w of repo.worktrees) {
+        const label = `${w.path}${w.branch ? `  (${w.branch})` : w.detached ? '  (detached)' : ''}`;
+        const sec = new Section('worktree', label, { path: w.path, branch: w.branch });
+        sec.hookName = 'magit-insert-worktree';
+        s.addSection(sec);
+      }
+      return s;
+    },
+  },
+  {
     name: 'magit-insert-modules',
     insert: repo => {
       if (repo.modules === undefined || repo.modules.length === 0) return undefined;
