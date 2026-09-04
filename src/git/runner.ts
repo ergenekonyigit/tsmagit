@@ -1,4 +1,4 @@
-import { spawn, SpawnOptions } from 'child_process';
+import { execFileSync, spawn, SpawnOptions } from 'child_process';
 import * as path from 'path';
 import * as fs from 'fs';
 import { GIT_GLOBAL_ARGUMENTS } from '../commands/context';
@@ -31,6 +31,22 @@ export class GitError extends Error {
 
 export function findRepoRoot(startDir?: string): string | undefined {
   let dir = path.resolve(startDir ?? process.cwd());
+  try {
+    if (fs.statSync(dir).isFile()) dir = path.dirname(dir);
+  } catch { /* let Git and the filesystem walk report the repository state */ }
+
+  // Git's --show-toplevel knows about repository metadata directories that do
+  // not contain a `.git` entry themselves, notably `.git/modules/<name>` for
+  // an initialized submodule.  Resolve through Git first so launching from a
+  // submodule gitdir opens that module rather than the superproject.
+  try {
+    const top = execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (top) return path.resolve(top);
+  } catch { /* fall back to the filesystem walk for ordinary repositories */ }
+
   while (true) {
     if (fs.existsSync(path.join(dir, '.git'))) return dir;
     const parent = path.dirname(dir);

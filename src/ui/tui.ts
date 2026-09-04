@@ -5215,14 +5215,8 @@ function setTextLines(b: MagitBuffer, lines: string[], kind: string): void {
 }
 
 export async function launchTui(repoPath?: string): Promise<void> {
-  const fs = await import('fs');
-  const path = await import('path');
-  let dir = path.resolve(repoPath ?? process.cwd());
-  while (!fs.existsSync(path.join(dir, '.git'))) {
-    const parent = path.dirname(dir);
-    if (parent === dir) { console.error('fatal: not a git repository'); process.exit(1); }
-    dir = parent;
-  }
+  const dir = findRepoRoot(repoPath ?? process.cwd());
+  if (!dir) { console.error('fatal: not a git repository'); process.exit(1); }
   const app = new TuiApp(dir);
   await app.refresh();
   if (process.stdout.isTTY) {
