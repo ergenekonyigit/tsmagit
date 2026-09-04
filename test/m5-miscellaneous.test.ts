@@ -94,9 +94,12 @@ class FakeUi implements misc.MiscUi {
     return true;
   }
   say(msg: string): void { this.said.push(msg); }
-  async streaming(args: string[]): Promise<void> { this.streamed.push(args); }
+  async streaming(args: string[]): Promise<number> { this.streamed.push(args); return 0; }
   async editor(args: string[]): Promise<number> { this.edited.push(args); return 0; }
   openProcessView(): void { this.processViewOpened++; }
+  async openForeignRepoStatus(_root: string): Promise<void> {}
+  fileAtPoint(): string | undefined { return undefined; }
+  showTextBuffer(_title: string, _text: string): void {}
   /** ReleasePromptUi shape (read-string with initial input). */
   async readString(prompt: string, initial: string): Promise<string> {
     return this.prompt(prompt, initial);
@@ -113,6 +116,8 @@ describe('tag machinery: release dwim [lisp magit-tag.el]', () => {
     // suffix weights: rc ranks below plain numbers of the same prefix
     expect(tagOps.versionListLess(tagOps.versionToList('1.3.0'), tagOps.versionToList('1.2.9'))).toBe(false);
     expect(tagOps.versionListLess(tagOps.versionToList('1.2.rc1'), tagOps.versionToList('1.2.0'))).toBe(true);
+    expect(tagOps.versionListLess(tagOps.versionToList('1.2.3-rc1'), tagOps.versionToList('1.2.2'))).toBe(false);
+    expect(tagOps.versionListLess(tagOps.versionToList('1.2.3-rc1'), tagOps.versionToList('1.2.3'))).toBe(true);
   });
 
   it('first release forces --edit and seeds from a Release-version subject', async () => {
@@ -206,6 +211,8 @@ describe('notes machinery [lisp magit-notes.el]', () => {
     expect(notesOps.notesRef(ctx)).toBe('refs/notes/commits');
     ctx.setConfig('core.notesRef', 'refs/notes/custom');
     expect(notesOps.notesRef(ctx)).toBe('refs/notes/custom');
+    ctx.setConfig('core.notesRef', 'custom');
+    expect(notesOps.notesRef(ctx)).toBe('refs/notes/custom');
     expect(notesOps.notesRef(ctx, 'other')).toBe('refs/notes/other');
     expect(notesOps.notesRef(ctx, 'refs/notes/x')).toBe('refs/notes/x');
   });
@@ -218,6 +225,17 @@ describe('notes machinery [lisp magit-notes.el]', () => {
     fs.mkdirSync(dir);
     expect(notesOps.mergingP(ctx)).toBe(false); // empty dir
     fs.writeFileSync(path.join(dir, 'somehash'), 'conflict');
+    expect(notesOps.mergingP(ctx)).toBe(true);
+  });
+
+  it('mergingP follows the linked worktree git path', () => {
+    const root = makeRepo('notes-merge-linked');
+    const linked = path.join(tmp('notes-merge-linked-tree'), 'tree');
+    execSync(`git -C ${root} worktree add -q -b notes-linked ${linked}`);
+    const ctx = new GitContext(linked);
+    const dir = ctx.run(['rev-parse', '--git-path', 'NOTES_MERGE_WORKTREE']).stdout.trim();
+    fs.mkdirSync(path.resolve(linked, dir), { recursive: true });
+    fs.writeFileSync(path.join(path.resolve(linked, dir), 'conflict'), 'conflict');
     expect(notesOps.mergingP(ctx)).toBe(true);
   });
 
@@ -250,8 +268,10 @@ describe('notes machinery [lisp magit-notes.el]', () => {
     const menus = buildDispatch(env);
     const notes = menus['notes']!;
     const visible = notes.groups.filter(g => !g.when || g.when());
-    expect(visible.map(g => g.title)).toEqual(['Actions']);
-    expect(visible[0]!.bindings.map(b => b.key)).toEqual(['c', 'a']);
+    expect(visible.map(g => g.title)).toEqual([
+      'Configure local settings', 'Configure global settings', 'Actions',
+    ]);
+    expect(visible[2]!.bindings.map(b => b.key)).toEqual(['c', 'a']);
   });
 });
 
@@ -270,6 +290,15 @@ describe('submodule machinery [lisp magit-submodule.el]', () => {
     const ctx = new GitContext(root);
     expect(submoduleOps.removeSafetySplit(ctx, [modPath]).dirty).toEqual([]);
     fs.appendFileSync(path.join(root, modPath, 'm.txt'), 'dirty\n');
+    expect(submoduleOps.removeSafetySplit(ctx, [modPath])).toEqual({
+      dirty: [modPath], clean: [],
+    });
+  });
+
+  it('remove safety split includes dotfiles', () => {
+    const { root, modPath } = makeSubmoduleFixture('sub-dotfile-dirty');
+    const ctx = new GitContext(root);
+    fs.writeFileSync(path.join(root, modPath, '.env'), 'secret=changed\n');
     expect(submoduleOps.removeSafetySplit(ctx, [modPath])).toEqual({
       dirty: [modPath], clean: [],
     });
@@ -328,6 +357,26 @@ describe('submodule machinery [lisp magit-submodule.el]', () => {
     expect(fs.existsSync(path.join(root, modPath))).toBe(false);
     // gitdir survives (C-u not pressed)
     expect(fs.existsSync(gitdirBefore!)).toBe(true);
+  });
+
+  it('o k moves the C-u gitdir to Trash when configured', async () => {
+    const { root, modPath } = makeSubmoduleFixture('sub-trash');
+    const ctx = new GitContext(root);
+    const gitdirBefore = submoduleOps.moduleGitdir(ctx, modPath)!;
+    const trashHome = tmp('sub-trash-home');
+    const previousTrashHome = process.env.XDG_DATA_HOME;
+    process.env.XDG_DATA_HOME = trashHome;
+    try {
+      ctx.setConfig('tsmagit.delete-to-trash', 't');
+      const ui = new FakeUi();
+      ui.cusValue = 1;
+      await misc.submoduleRemove(ctx, ui, [modPath], []);
+      expect(fs.existsSync(gitdirBefore)).toBe(false);
+      expect(fs.readdirSync(path.join(trashHome, 'Trash', 'files'))).toHaveLength(1);
+    } finally {
+      if (previousTrashHome === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = previousTrashHome;
+    }
   });
 });
 
@@ -390,6 +439,11 @@ describe('bundle machinery [lisp magit-bundle.el]', () => {
     const msg = bundleOps.formatTrackingMeta(meta);
     expect(msg.startsWith(';; git-bundle tracking\n')).toBe(true);
     expect(bundleOps.parseTrackingMeta(msg)).toEqual(meta);
+    const properAlist = [
+      ';; git-bundle tracking',
+      '((file "r.bundle") (branch "master") (refs "HEAD" "extra") (args "--all"))',
+    ].join('\n');
+    expect(bundleOps.parseTrackingMeta(properAlist)).toEqual(meta);
     expect(bundleOps.isTrackingMessage('plain tag msg')).toBe(false);
     expect(bundleOps.parseTrackingMeta('plain')).toBeUndefined();
   });
@@ -457,6 +511,19 @@ describe('wip machinery [lisp magit-wip.el]', () => {
     expect(refs).toContain('refs/wip/index/refs/heads/master');
     const subjects = ctx.run(['log', '--format=%s', 'refs/wip/wtree/refs/heads/master']).stdout;
     expect(subjects).toContain('wip-save tracked files');
+  });
+
+  it('filters untracked paths from explicit file snapshots', () => {
+    const root = makeRepo('wip-explicit-untracked', 1);
+    const ctx = new GitContext(root);
+    fs.appendFileSync(path.join(root, 'f0.txt'), 'tracked change\n');
+    fs.writeFileSync(path.join(root, 'untracked.txt'), 'must not enter WIP\n');
+    wipOps.wipCommit(ctx, { files: ['f0.txt', 'untracked.txt'] });
+    const wtip = ctx.revParse('refs/wip/wtree/refs/heads/master');
+    expect(wtip).toBeTruthy();
+    const files = ctx.run(['ls-tree', '-r', '--name-only', wtip!]).stdout;
+    expect(files).toContain('f0.txt');
+    expect(files).not.toContain('untracked.txt');
   });
 
   it('snapshots accumulate and follow the branch name when switching', () => {
@@ -666,6 +733,33 @@ describe('worktree plan [lisp magit-worktree.el]', () => {
     await expect(misc.worktreeMove(ctx, new FakeUi(), root, path.join(root, 'moved'), root))
       .rejects.toThrow('main working tree');
   });
+
+  it('reports the actual nested destination when moving into an existing directory', async () => {
+    const root = makeRepo('wt-existing-dest', 1);
+    execSync('git branch wtbranch', { cwd: root });
+    const source = path.join(tmp('wt-existing-source'), 'linked');
+    execSync(`git worktree add -q ${source} wtbranch`, { cwd: root });
+    const destination = tmp('wt-existing-destination');
+    const ctx = new GitContext(root);
+    const ui = new FakeUi();
+    ui.streaming = async (args, cwd) => ctx.run(args, undefined, { cwd }).code;
+    await misc.worktreeMove(ctx, ui, source, destination, root);
+    expect(misc.listWorktrees(ctx).map(w => w.path)).toContain(path.join(destination, 'linked'));
+  });
+
+  it('runs commands from a foreign status view in that repository', async () => {
+    const root = makeRepo('wt-foreign-context', 1);
+    execSync('git branch wtbranch', { cwd: root });
+    const linked = path.join(tmp('wt-foreign-context-tree'), 'linked');
+    execSync(`git worktree add -q ${linked} wtbranch`, { cwd: root });
+    fs.appendFileSync(path.join(linked, 'f0.txt'), 'foreign change\n');
+    const { TuiApp } = await import('../src/ui/tui');
+    const app = new TuiApp(root);
+    await app.refresh();
+    await app.openForeignRepoStatus(linked);
+    await app.execCommand('stage-all', []);
+    expect(execSync('git diff --cached --name-only', { cwd: linked, encoding: 'utf8' })).toContain('f0.txt');
+  });
 });
 
 describe('blob viewer index objects [MAP:visit]', () => {
@@ -715,8 +809,8 @@ describe('M5 TUI wiring', () => {
     expect(app.transient.currentName).toBe('sparse');
     // dispatch e → sparse-enable streams `sparse-checkout init --cone`
     const streamed: string[][] = [];
-    (app as unknown as { runStreaming: (p: unknown, args: string[]) => Promise<void> })
-      .runStreaming = async (_p: unknown, args: string[]) => { streamed.push(args); };
+    (app as unknown as { runStreaming: (p: unknown, args: string[]) => Promise<number> })
+      .runStreaming = async (_p: unknown, args: string[]) => { streamed.push(args); return 0; };
     await app.handleKey('e');
     expect(streamed[0]).toEqual(['sparse-checkout', 'init', '--cone']);
   });

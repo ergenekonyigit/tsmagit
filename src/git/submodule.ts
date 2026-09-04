@@ -95,13 +95,8 @@ export function removeSafetySplit(ctx: GitContext, modules: string[]): RemoveSaf
   const clean: string[] = [];
   for (const mod of modules) {
     const abs = path.join(ctx.repoRoot, mod);
-    let isDirty = false;
-    if (fs.existsSync(abs)) {
-      const hasEntries = fs.readdirSync(abs).some(f => !f.startsWith('.'));
-      if (hasEntries && ctx.run(['-C', abs, 'status', '--porcelain']).stdout.trim() !== '') {
-        isDirty = true;
-      }
-    }
+    const isDirty = fs.existsSync(abs)
+      && ctx.run(['-C', abs, 'status', '--porcelain', '--untracked-files=all']).stdout.trim() !== '';
     (isDirty ? dirty : clean).push(mod);
   }
   return { dirty, clean };
@@ -109,12 +104,25 @@ export function removeSafetySplit(ctx: GitContext, modules: string[]): RemoveSaf
 
 /** The module's gitdir under the superproject (.git/modules/<name>) when
  * present — absorbgitdirs moves nested gitdirs here before removal. */
-export function moduleGitdir(ctx: GitContext, modulePath: string): string | undefined {
-  const name = parseGitmodules(ctx).find(m => m.path === modulePath)?.name
+export function moduleGitdir(ctx: GitContext, modulePath: string, moduleName?: string): string | undefined {
+  const name = moduleName ?? parseGitmodules(ctx).find(m => m.path === modulePath)?.name
     ?? modulePath.split('/').filter(Boolean).pop()!;
-  const dir = path.join(ctx.repoRoot, '.git', 'modules', ...modulePath.split('/'));
-  const byName = path.join(ctx.repoRoot, '.git', 'modules', name);
-  for (const candidate of [dir, byName]) {
+  const modulesPath = ctx.run(['rev-parse', '--git-path', 'modules']);
+  const modulesRoot = modulesPath.code === 0
+    ? path.resolve(ctx.repoRoot, modulesPath.stdout.trim())
+    : path.join(ctx.repoRoot, '.git', 'modules');
+  const nested = path.join(modulesRoot, ...modulePath.split('/'));
+  const byName = path.join(modulesRoot, ...name.split('/'));
+  const moduleGit = path.join(ctx.repoRoot, modulePath, '.git');
+  let linkedGitdir: string | undefined;
+  try {
+    if (fs.statSync(moduleGit).isFile()) {
+      const match = /^gitdir:\s*(.+)$/im.exec(fs.readFileSync(moduleGit, 'utf8'));
+      if (match) linkedGitdir = path.resolve(path.dirname(moduleGit), match[1]!.trim());
+    }
+  } catch { /* module may already be unpopulated */ }
+  for (const candidate of [linkedGitdir, nested, byName]) {
+    if (!candidate) continue;
     if (fs.existsSync(candidate)) return candidate;
   }
   return undefined;

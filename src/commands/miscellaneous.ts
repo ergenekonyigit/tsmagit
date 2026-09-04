@@ -13,6 +13,16 @@ import * as subtreeOps from '../git/subtree';
 import * as sparseOps from '../git/sparse';
 import * as bundleOps from '../git/bundle';
 import * as wipOps from '../git/wip';
+import * as worktreeOps from '../git/worktree';
+
+// Compatibility exports for callers that historically imported these command
+// helpers; the implementation now lives in the worktree machinery module.
+export const listWorktrees = worktreeOps.listWorktrees;
+export function worktreeDeletePlan(
+  ctx: GitContext, entry: worktreeOps.WorktreeEntry, dirty: boolean,
+): worktreeOps.WorktreeDeletePlan | undefined {
+  return worktreeOps.worktreeDeletePlan(ctx, worktreeOps.listWorktrees(ctx), entry, dirty);
+}
 
 /** The TUI surface the flows need (structurally satisfied by TuiApp). */
 export interface MiscUi {
@@ -25,10 +35,18 @@ export interface MiscUi {
   gatedConfirm(req: ConfirmRequest): Promise<boolean>;
   say(msg: string): void;
   /** Streaming git run ([MAP:process]); output lands in the process log. */
-  streaming(args: string[], cwd?: string): Promise<void>;
+  streaming(args: string[], cwd?: string): Promise<number>;
   /** Suspend + run git with GIT_EDITOR pinned ([MAP:editor]). */
   editor(args: string[]): Promise<number>;
   openProcessView(): void;
+  openForeignRepoStatus(root: string): Promise<void>;
+  fileAtPoint(): string | undefined;
+  showTextBuffer(title: string, text: string): void;
+}
+
+async function runEditor(ui: MiscUi, args: string[]): Promise<void> {
+  const code = await ui.editor(args);
+  if (code !== 0) throw new Error(`Editor exited with status ${code}`);
 }
 
 // ---------- Tagging ----------
@@ -46,7 +64,7 @@ export async function tagCreate(ctx: GitContext, ui: MiscUi, args: string[]): Pr
   const editorTag = wargs.some(a =>
     a === '--annotate' || a === '--edit' || a === '--sign'
     || a === '--local-user' || a.startsWith('--local-user='));
-  if (editorTag) await ui.editor(wargs);
+  if (editorTag) await runEditor(ui, wargs);
   else {
     const r = ctx.run(wargs);
     if (r.code !== 0) throw new Error(r.stderr.trim().split('\n')[0] || 'tag failed');
@@ -69,7 +87,7 @@ export async function tagRelease(ctx: GitContext, ui: MiscUi, args: string[]): P
   if (proposal.msg) wargs.push('-m', proposal.msg);
   wargs.push(proposal.tag);
   // [lisp] runs through with-editor so --edit/-a seed TAG_EDITMSG
-  await ui.editor(wargs);
+  await runEditor(ui, wargs);
 }
 
 /** `t k` — region multi-delete ("Delete %d tags") else single defaulting to
@@ -81,10 +99,10 @@ export async function tagDelete(ctx: GitContext, ui: MiscUi, tags?: string[]): P
     names = t ? [t] : [];
   }
   if (names.length === 0) return;
-  if (names.length > 1) {
-    const ok = await ui.gatedConfirm({ pluralPrompt: 'Delete %d tags', items: names });
-    if (!ok) return;
-  }
+  const ok = names.length > 1
+    ? await ui.gatedConfirm({ action: 'delete-tags', pluralPrompt: 'Delete %d tags', items: names })
+    : await ui.gatedConfirm({ action: 'delete-tags', prompt: `Delete ${names[0]}` });
+  if (!ok) return;
   ctx.runChecked(['tag', '-d', ...names]);
   ui.say(names.length === 1 ? `Deleted ${names[0]}` : `Deleted ${names.length} tags`);
 }
@@ -106,20 +124,21 @@ export async function tagPrune(ctx: GitContext, ui: MiscUi): Promise<void> {
   let local: string[] | undefined = sets.localOnly;
   let remoteTags: string[] | undefined = sets.remoteOnly;
   if (local && local.length > 0) {
-    const ok = await ui.confirm(local.length === 1
-      ? `Delete ${local[0]} locally? `
-      : `${local.join(', ')}\n\nDelete ${local.length} tags locally? `);
+    const ok = await ui.gatedConfirm({ action: 'delete-tags', prompt: local.length === 1
+      ? `Delete ${local[0]} locally`
+      : `${local.join(', ')}\n\nDelete ${local.length} tags locally` });
     if (!ok) local = undefined;
   } else local = undefined;
   if (remoteTags && remoteTags.length > 0) {
-    const ok = await ui.confirm(remoteTags.length === 1
-      ? `Delete ${remoteTags[0]} from remote? `
-      : `${remoteTags.join(', ')}\n\nDelete ${remoteTags.length} tags from remote? `);
+    const ok = await ui.gatedConfirm({ action: 'delete-tags', prompt: remoteTags.length === 1
+      ? `Delete ${remoteTags[0]} from remote`
+      : `${remoteTags.join(', ')}\n\nDelete ${remoteTags.length} tags from remote` });
     if (!ok) remoteTags = undefined;
   } else remoteTags = undefined;
   if (local && local.length > 0) ctx.runChecked(['tag', '-d', ...local]);
   if (remoteTags && remoteTags.length > 0) {
-    await ui.streaming(['push', remote, ...remoteTags.map(t => `:${t}`)]);
+    const code = await ui.streaming(['push', remote, ...remoteTags.map(t => `:${t}`)]);
+    if (code !== 0) throw new Error(`tag prune push failed (exit ${code})`);
   }
 }
 
@@ -141,34 +160,37 @@ export async function notesEdit(ui: MiscUi, args: string[], obj?: string): Promi
   const target = obj ? [obj, notesRefArg(args) ?? ''] as [string, string] : await notesTarget(ui, args);
   if (!target) return;
   const wargs = ['notes'];
-  if (target[1]) wargs.push(`--ref=${target[1]}`);
+  if (target[1]) wargs.push(`--ref=${notesOps.prefixNotesRef(target[1])}`);
   wargs.push('edit', target[0]);
-  await ui.editor(wargs);
+  await runEditor(ui, wargs);
 }
 
 export async function notesRemove(ui: MiscUi, args: string[], obj?: string): Promise<void> {
   const target = obj ? [obj, notesRefArg(args) ?? ''] as [string, string] : await notesTarget(ui, args);
   if (!target) return;
   const wargs = ['notes'];
-  if (target[1]) wargs.push(`--ref=${target[1]}`);
+  if (target[1]) wargs.push(`--ref=${notesOps.prefixNotesRef(target[1])}`);
   wargs.push('remove', target[0]);
-  await ui.editor(wargs);
+  await runEditor(ui, wargs);
 }
 
 /** `T p` — dry-run shows the process surface first, like upstream. */
-export function notesPrune(ctx: GitContext, ui: MiscUi, args: string[]): Promise<void> {
+export async function notesPrune(ctx: GitContext, ui: MiscUi, args: string[]): Promise<void> {
   const dry = args.includes('--dry-run');
   if (dry) ui.openProcessView();
-  return ui.streaming(['notes', 'prune', ...(dry ? ['--dry-run'] : [])]);
+  const code = await ui.streaming(['notes', 'prune', ...(dry ? ['--dry-run'] : [])]);
+  if (code !== 0) throw new Error(`notes prune failed (exit ${code})`);
 }
 
 export async function notesMerge(ui: MiscUi, args: string[]): Promise<void> {
   const ref = await ui.prompt('Merge reference');
   if (!ref) return;
   const strategy = args.find(a => a.startsWith('--strategy='));
-  await ui.editor(strategy
-    ? ['-c', `notes.mergeStrategy=${strategy.slice('--strategy='.length)}`, 'notes', 'merge', ref]
-    : ['notes', 'merge', ref]);
+  const notesRef = notesRefArg(args);
+  const refArg = notesRef ? [`--ref=${notesOps.prefixNotesRef(notesRef)}`] : [];
+  await runEditor(ui, strategy
+    ? ['-c', `notes.mergeStrategy=${strategy.slice('--strategy='.length)}`, 'notes', ...refArg, 'merge', ref]
+    : ['notes', ...refArg, 'merge', ref]);
 }
 
 export function notesMergeCommit(ui: MiscUi): Promise<number> {
@@ -232,8 +254,9 @@ export async function submoduleAdd(ctx: GitContext, ui: MiscUi, args: string[]):
   const wargs = ['submodule', 'add', ...args.filter(a => a === '--force')];
   if (name) wargs.push('--name', name);
   wargs.push('--', url, path);
-  await ui.streaming(wargs);
-  ctx.run(['submodule', 'absorbgitdirs', path]);
+  const code = await ui.streaming(wargs);
+  if (code !== 0) throw new Error(`submodule add failed (exit ${code})`);
+  ctx.runChecked(['submodule', 'absorbgitdirs', path]);
 }
 
 type SubmoduleBulkAction = 'register' | 'populate' | 'update' | 'synchronize' | 'depopulate' | 'fetch';
@@ -274,15 +297,16 @@ export async function submoduleBulk(
   const pass = args.filter(a => allowed[action]!.includes(a));
   const wargs = [...gitArgs[action], ...pass];
   if (action !== 'fetch') wargs.push('--', ...modules);
-  await ui.streaming(wargs);
-  ui.say(SUBMODULE_VERBS[action]);
+  const code = await ui.streaming(wargs);
+  if (code === 0) ui.say(SUBMODULE_VERBS[action]);
+  else throw new Error(`${action} submodule operation failed (exit ${code})`);
 }
 
 /**
  * `o k` — remove safety ladder ([lisp] magit-submodule-remove): dirty
  * modules need --force (stashed as backup), gitdirs are NEVER touched
- * unless C-u offers deletion ([MAP:trash]; plain unlink — the port ships no
- * Trash backend anywhere yet), nested gitdirs are absorbed into the
+ * unless C-u offers deletion ([MAP:trash]; plain unlink by default, with
+ * freedesktop Trash behind the config knob), nested gitdirs are absorbed into the
  * superproject gitdir first.
  */
 export async function submoduleRemove(
@@ -303,7 +327,7 @@ export async function submoduleRemove(
         : { pluralPrompt: 'Remove %d dirty modules', items: dirty });
       if (!ok) return;
       for (const mod of dirty) {
-        ctx.run(['-C', mod, 'stash', 'push', '-m', 'backup before removal of this module']);
+        ctx.runChecked(['-C', mod, 'stash', 'push', '-u', '-m', 'backup before removal of this module']);
       }
       work = [...work, ...dirty];
     } else {
@@ -316,6 +340,7 @@ export async function submoduleRemove(
   ctx.runChecked(['submodule', 'absorbgitdirs', '--', ...work]);
   const force = args.filter(a => a === '--force');
   ctx.runChecked(['submodule', 'deinit', ...force, '--', ...work]);
+  const gitdirs = new Map(work.map(mod => [mod, submoduleOps.moduleGitdir(ctx, mod)]));
   ctx.runChecked(['rm', ...force, '--', ...work]);
   if (ui.cus() > 0) {
     // C-u offers gitdir deletion; declining leaves them in .git/modules
@@ -324,8 +349,8 @@ export async function submoduleRemove(
       : { pluralPrompt: 'Delete gitdirs of %d modules', items: work });
     if (ok) {
       for (const mod of work) {
-        const dir = submoduleOps.moduleGitdir(ctx, mod);
-        if (dir) fs.rmSync(dir, { recursive: true, force: true });
+        const dir = gitdirs.get(mod);
+        if (dir) worktreeOps.removePathWithPolicy(ctx, dir);
       }
     }
   }
@@ -339,9 +364,13 @@ async function resolvePrefix(
 ): Promise<string | undefined> {
   // --prefix= set in the transient suppresses prompting ([lisp] dwim)
   const set = subtreeOps.prefixOf(args);
-  if (set !== undefined) return set;
+  if (set !== undefined) return validatePrefix(ctx, set);
   const input = await ui.prompt(`${verb} prefix`, '');
   if (!input) return undefined;
+  return validatePrefix(ctx, input);
+}
+
+function validatePrefix(ctx: GitContext, input: string): string {
   const root = path.resolve(ctx.repoRoot);
   const absolute = path.resolve(root, input);
   if (absolute !== root && !absolute.startsWith(`${root}${path.sep}`)) {
@@ -409,9 +438,10 @@ function parseDirInput(input: string): string[] {
   return input.split(/[,\s]+/).map(s => s.trim().replace(/\/+$/, '')).filter(Boolean);
 }
 
-export function sparseEnable(ctx: GitContext, ui: MiscUi, args: string[]): Promise<void> {
+export async function sparseEnable(ctx: GitContext, ui: MiscUi, args: string[]): Promise<void> {
   const idx = args.includes('--sparse-index') ? ['--sparse-index'] : [];
-  return ui.streaming(['sparse-checkout', 'init', '--cone', ...idx]);
+  const code = await ui.streaming(['sparse-checkout', 'init', '--cone', ...idx]);
+  if (code !== 0) throw new Error(`sparse checkout enable failed (exit ${code})`);
 }
 
 export async function sparseSet(ctx: GitContext, ui: MiscUi): Promise<void> {
@@ -419,7 +449,8 @@ export async function sparseSet(ctx: GitContext, ui: MiscUi): Promise<void> {
     sparseOps.revisionDirectories(ctx)[0] ?? ''));
   if (dirs.length === 0) return;
   sparseOps.autoEnable(ctx);
-  await ui.streaming(['sparse-checkout', 'set', ...dirs]);
+  const code = await ui.streaming(['sparse-checkout', 'set', ...dirs]);
+  if (code !== 0) throw new Error(`sparse checkout set failed (exit ${code})`);
 }
 
 export async function sparseAdd(ctx: GitContext, ui: MiscUi): Promise<void> {
@@ -428,7 +459,8 @@ export async function sparseAdd(ctx: GitContext, ui: MiscUi): Promise<void> {
   const dirs = parseDirInput(input);
   if (dirs.length === 0) return;
   sparseOps.autoEnable(ctx);
-  await ui.streaming(['sparse-checkout', 'add', ...dirs]);
+  const code = await ui.streaming(['sparse-checkout', 'add', ...dirs]);
+  if (code !== 0) throw new Error(`sparse checkout add failed (exit ${code})`);
 }
 
 // ---------- Bundle ----------
@@ -479,8 +511,16 @@ export async function bundleUpdateTracked(ctx: GitContext, ui: MiscUi): Promise<
 }
 
 /** `v` — verify into the process surface ([MAP:process]). */
-export function bundleVerify(ui: MiscUi, file?: string): Promise<void> {
-  return file ? ui.streaming(['bundle', 'verify', file]) : Promise.resolve();
+export function bundleVerify(ui: MiscUi, file?: string): Promise<number> {
+  return file ? ui.streaming(['bundle', 'verify', file]) : Promise.resolve(0);
+}
+
+export async function bundleVerifyFlow(ctx: GitContext, ui: MiscUi, args: string[]): Promise<void> {
+  let file = ui.fileAtPoint();
+  file = await ui.prompt('Verify bundle', file ?? '') || undefined;
+  if (!file) return;
+  const code = await ui.streaming(['bundle', 'verify', ...args, file]);
+  if (code !== 0) throw new Error(`bundle verify failed (exit ${code})`);
 }
 
 /** `l` — heads captured into a text buffer by the caller. */
@@ -490,34 +530,44 @@ export function bundleListHeads(ctx: GitContext, file: string): string {
   return r.stdout;
 }
 
-// ---------- Worktrees ----------
-
-export interface WorktreeEntry {
-  path: string;
-  head: string;
-  branch?: string;
-  bare: boolean;
-  detached: boolean;
-  locked?: string | true;
+/** `l` — list heads into a text view. */
+export async function bundleListHeadsFlow(ctx: GitContext, ui: MiscUi): Promise<void> {
+  let file = ui.fileAtPoint();
+  file = await ui.prompt('List heads of bundle', file ?? '') || undefined;
+  if (!file) return;
+  const out = bundleListHeads(ctx, file);
+  ui.showTextBuffer(`Bundle ${path.basename(file)}`, out.trim() || '(no refs)');
+  ui.say(`Listed heads of ${file}`);
 }
 
-/** `git worktree --porcelain list` parser (primary first, like upstream). */
-export function listWorktrees(ctx: GitContext): WorktreeEntry[] {
-  const out: WorktreeEntry[] = [];
-  let cur: Partial<WorktreeEntry> = {};
-  for (const line of ctx.run(['worktree', 'list', '--porcelain']).stdout.split('\n')) {
-    if (line.startsWith('worktree ')) {
-      if (cur.path) out.push(cur as WorktreeEntry);
-      cur = { path: line.slice('worktree '.length), bare: false, detached: false };
-    } else if (line.startsWith('HEAD ')) cur.head = line.slice(5).trim();
-    else if (line.startsWith('branch ')) cur.branch = line.slice(7).trim();
-    else if (line === 'bare') cur.bare = true;
-    else if (line === 'detached') cur.detached = true;
-    else if (line === 'locked') cur.locked = true;
-    else if (line.startsWith('locked ')) cur.locked = line.slice(7).trim();
-  }
-  if (cur.path) out.push(cur as WorktreeEntry);
-  return out;
+// ---------- Worktrees ----------
+
+/** `Z b` — create a worktree for an existing branch/revision. */
+export async function worktreeCheckout(ctx: GitContext, ui: MiscUi): Promise<void> {
+  const dir = await ui.prompt('Worktree directory');
+  if (!dir) return;
+  const ref = await ui.pickRef('Branch', true);
+  if (!ref) return;
+  const target = worktreeOps.worktreePath(ctx, dir);
+  const code = await ui.streaming(['worktree', 'add', target, ref]);
+  if (code !== 0) throw new Error(`worktree checkout failed (exit ${code})`);
+  await ui.openForeignRepoStatus(target);
+  ui.say(`Status: ${ref}`);
+}
+
+/** `Z c` — create a new branch in a worktree from an explicit start point. */
+export async function worktreeBranch(ctx: GitContext, ui: MiscUi): Promise<void> {
+  const dir = await ui.prompt('Worktree directory');
+  if (!dir) return;
+  const branch = await ui.prompt('New branch name');
+  if (!branch) return;
+  const start = await ui.pickRef('Start point', true);
+  if (!start) return;
+  const target = worktreeOps.worktreePath(ctx, dir);
+  const code = await ui.streaming(['worktree', 'add', '-b', branch, target, start]);
+  if (code !== 0) throw new Error(`worktree branch creation failed (exit ${code})`);
+  await ui.openForeignRepoStatus(target);
+  ui.say(`Status: ${branch}`);
 }
 
 /**
@@ -528,45 +578,103 @@ export async function worktreeMove(
   ctx: GitContext, ui: MiscUi,
   worktree: string, dest: string, startCwd: string,
 ): Promise<{ movedTo?: string }> {
-  const primary = listWorktrees(ctx)[0];
-  if (primary && path.resolve(worktree) === path.resolve(primary.path)) {
+  const before = worktreeOps.listWorktrees(ctx);
+  const primary = before[0];
+  const stableRoot = worktreeOps.stableWorktreeRoot(before, ctx.repoRoot);
+  const operationCtx = stableRoot === ctx.repoRoot ? ctx : new GitContext(stableRoot);
+  operationCtx.executable = ctx.executable;
+  operationCtx.invocationObserver = ctx.invocationObserver;
+  const source = path.resolve(worktree);
+  if (primary && worktreeOps.isPrimaryWorktree(before, source)) {
     throw new Error('You may not move the main working tree');
   }
-  await ui.streaming(['worktree', 'move', worktree, dest]);
+  const entry = before.find(w => path.resolve(w.path) === source);
+  const code = await ui.streaming(['worktree', 'move', source, dest], stableRoot);
+  if (code !== 0) throw new Error(`worktree move failed (exit ${code})`);
+  const destination = path.resolve(dest);
+  const candidates = [
+    destination,
+    path.join(destination, path.basename(source)),
+  ];
+  const after = worktreeOps.listWorktrees(operationCtx);
+  const moved = after.find(w => {
+    if (!candidates.includes(path.resolve(w.path))) return false;
+    return !source || path.resolve(w.path) !== source;
+  }) ?? after.find(w => {
+    if (!entry || path.resolve(w.path) === source) return false;
+    return w.head === entry.head && w.branch === entry.branch;
+  });
   // cwd gone with the move ⇒ the old status view is dead [lisp]
-  return { movedTo: fs.existsSync(startCwd) ? undefined : dest };
+  return { movedTo: fs.existsSync(startCwd) ? undefined : moved?.path };
 }
 
-export interface WorktreeDeletePlan {
-  verb: 'Delete' | 'Trash';
-  prompt: string;
-  lockedError?: string;
+/** Prompt and execute `Z m`; kept in the MiscUi flow seam. */
+export async function worktreeMoveFlow(
+  ctx: GitContext, ui: MiscUi, selected: string | undefined, startCwd: string,
+): Promise<void> {
+  const entries = worktreeOps.listWorktrees(ctx).slice(1);
+  const paths = entries.map(w => w.path);
+  const picked = await ui.pickFrom(paths, 'Move worktree', selected ? { fallbackDefault: selected } : undefined);
+  if (!picked) return;
+  const destination = await ui.prompt('Move worktree to: ');
+  if (!destination) return;
+  const dest = path.resolve(ctx.repoRoot, destination);
+  const result = await worktreeMove(ctx, ui, picked, dest, startCwd);
+  const movedTo = result.movedTo;
+  if (movedTo) {
+    await ui.openForeignRepoStatus(movedTo);
+    ui.say(`Moved to ${movedTo}`);
+  } else {
+    ui.say(`Moved ${picked} to ${dest}`);
+  }
+}
+
+/** `Z k` — confirm, remove and prune a non-primary worktree. */
+export async function worktreeDelete(
+  ctx: GitContext, ui: MiscUi, selected?: string, startCwd = process.cwd(),
+): Promise<void> {
+  const entries = worktreeOps.listWorktrees(ctx).slice(1);
+  const allEntries = worktreeOps.listWorktrees(ctx);
+  const stableRoot = worktreeOps.stableWorktreeRoot(allEntries, ctx.repoRoot);
+  const paths = entries.map(w => w.path);
+  const worktree = selected ?? await ui.pickFrom(paths, 'Delete worktree');
+  if (!worktree) return;
+  const entry = entries.find(w => path.resolve(w.path) === path.resolve(worktree));
+  if (!entry) throw new Error(`Unknown worktree ${worktree}`);
+  const dirty = worktreeOps.worktreeDirty(ctx, entry);
+  const plan = worktreeOps.worktreeDeletePlan(ctx, allEntries, entry, dirty);
+  if (!plan) {
+    const code = await ui.streaming(['worktree', 'prune'], stableRoot);
+    if (code !== 0) throw new Error(`worktree prune failed (exit ${code})`);
+    return;
+  }
+  if (!(await ui.gatedConfirm({
+    action: 'delete-worktrees',
+    prompt: plan.prompt.replace(/\?\s*$/, ''),
+  }))) return;
+  worktreeOps.removePathWithPolicy(ctx, entry.path);
+  const code = await ui.streaming(['worktree', 'prune'], stableRoot);
+  if (code !== 0) throw new Error(`worktree prune failed (exit ${code})`);
+  if (!fs.existsSync(startCwd)) {
+    const primary = worktreeOps.listWorktrees(new GitContext(stableRoot))[0]?.path;
+    if (primary) await ui.openForeignRepoStatus(primary);
+  }
+  ui.say(`${plan.verb === 'Trash' ? 'Trashed' : 'Deleted'} ${path.basename(entry.path)}`);
+}
+
+/** `Z g` — visit the real status view of a worktree. */
+export async function worktreeStatus(
+  ctx: GitContext, ui: MiscUi, selected?: string,
+): Promise<void> {
+  const paths = worktreeOps.listWorktrees(ctx).map(w => w.path);
+  const worktree = selected ?? await ui.pickFrom(paths, 'Visit worktree');
+  if (worktree) await ui.openForeignRepoStatus(worktree);
 }
 
 /**
- * `Z k` plan ([lisp]): primary undeletable, locked errors with its reason,
- * uncommitted changes append "despite uncommitted changes", trash knob
- * flips the verb ([MAP:trash]: unlink default).
+ * `Z k` uses the worktree machinery for primary/locked/dirty safety and the
+ * configured unlink-vs-trash policy; this module only prompts and dispatches.
  */
-export function worktreeDeletePlan(
-  ctx: GitContext, entry: WorktreeEntry, dirty: boolean,
-): WorktreeDeletePlan | undefined {
-  const primary = listWorktrees(ctx)[0]!;
-  if (entry.path === primary.path) {
-    throw new Error(`Deleting ${entry.path} would delete the shared .git directory`);
-  }
-  if (entry.locked) {
-    const reason = typeof entry.locked === 'string' ? ` [reason: ${entry.locked}]` : '';
-    throw new Error(`Cannot delete locked ${entry.path}${reason}`);
-  }
-  if (!fs.existsSync(entry.path)) return undefined; // pruned below
-  const useTrash = ctx.config('tsmagit.delete-to-trash') === 't';
-  const verb = useTrash ? 'Trash' : 'Delete';
-  return {
-    verb,
-    prompt: `${verb} worktree "${entry.path.split('/').filter(Boolean).pop()}"${dirty ? ' despite uncommitted changes' : ''}? `,
-  };
-}
 
 
 // ---------- Wip ----------

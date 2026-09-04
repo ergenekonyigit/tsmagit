@@ -4,7 +4,7 @@
 // 3 chars, green when 0 / red otherwise.
 import { spawn } from 'child_process';
 import { Section } from '../ui/section';
-import type { GitContext } from '../commands/context';
+import { GIT_GLOBAL_ARGUMENTS, GitContext } from '../commands/context';
 
 export interface ProcessEntry {
   id: number;
@@ -135,6 +135,8 @@ export interface SpawnHooks {
   onAppend?: (entry: ProcessEntry) => void;
   onStart?: (entry: ProcessEntry) => void;
   onSpawn?: (entry: ProcessEntry, child: import('child_process').ChildProcess) => void;
+  /** Git executable override ([MAP:customizing]). */
+  executable?: string;
 }
 
 /** Async streaming run recorded into the log (network ops stream without blocking). */
@@ -150,7 +152,9 @@ export function spawnLogged(
   const entry = log.begin(program, program === 'shell' ? [args.join(' ')] : args, rel);
   hooks.onStart?.(entry);
   return new Promise(resolve => {
-    const argv = program === 'shell' ? ['sh', '-c', entry.args[0] ?? ''] : ['git', ...args];
+    const argv = program === 'shell'
+      ? ['sh', '-c', entry.args[0] ?? '']
+      : [hooks.executable ?? ctx.executable, ...GIT_GLOBAL_ARGUMENTS, ...args];
     const child = spawn(argv[0]!, argv.slice(1), {
       cwd: cwd ?? ctx.repoRoot,
       // GIT_TERMINAL_PROMPT=0 keeps network ops non-interactive ([MAP:process]):

@@ -32,9 +32,11 @@ function versionTokenWeight(token: string): number {
   return -5; // unknown qualifiers sort below known ones (version-list-< shape)
 }
 
-/** version-to-list analog: dot-split tokens compared with suffix weights. */
+/** version-to-list analog: compare numeric and qualifier components separately.
+ * In particular, 1.2.3-rc1 must remain newer than 1.2.2 but older than
+ * 1.2.3; splitting only on dots loses that ordering. */
 export function versionToList(ver: string): number[] {
-  return ver.split('.').map(versionTokenWeight);
+  return (ver.match(/\d+|[a-z]+/gi) ?? []).map(versionTokenWeight);
 }
 
 export function versionListLess(a: number[], b: number[]): boolean {

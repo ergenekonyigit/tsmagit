@@ -4,7 +4,7 @@
 // `H` can name the hook behind the section at point.
 import { Section } from '../ui/section';
 import {
-  MagitRepository, MagitChange, ChangeStatus, Commit,
+  MagitRepository, MagitBranch, MagitChange, ChangeStatus, Commit,
 } from '../git/models';
 import type { RebaseSequenceInfo } from '../git/rebaseInfo';
 
@@ -59,17 +59,17 @@ function fileSection(c: MagitChange, kind: 'unstaged' | 'staged' | 'untracked' |
 
 function headLine(repo: MagitRepository): string {
   if (repo.detached || !repo.HEAD) {
-    return `Head:     ${(repo as unknown as { headCommit?: string }).headCommit ?? 'detached'} (detached)`;
+    return `Head:     ${repo.headCommit ?? 'detached'} (detached)`;
   }
-  let line = `Head:     ${repo.HEAD.name}`;
-  if (repo.HEAD.upstream) {
-    const u = repo.HEAD.upstream;
-    const ab: string[] = [];
-    if ((repo.HEAD.ahead ?? 0) > 0) ab.push(`ahead ${repo.HEAD.ahead}`);
-    if ((repo.HEAD.behind ?? 0) > 0) ab.push(`behind ${repo.HEAD.behind}`);
-    line += `${u.remote}/${u.name}${ab.length ? ` [${ab.join(', ')}]` : ''}`;
-  }
-  return line;
+  return `Head:     ${repo.HEAD.name}`;
+}
+
+function divergence(ref: MagitBranch['upstream']): string {
+  if (!ref) return '';
+  const parts: string[] = [];
+  if ((ref.ahead?.commits.length ?? 0) > 0) parts.push(`ahead ${ref.ahead!.commits.length}`);
+  if ((ref.behind?.commits.length ?? 0) > 0) parts.push(`behind ${ref.behind!.commits.length}`);
+  return parts.length ? ` [${parts.join(', ')}]` : '';
 }
 
 function commitListSection(title: string, type: string, commits: Commit[], markers?: Record<string, '+' | '-'>): Section {
@@ -132,6 +132,12 @@ export interface StatusViewOptions {
   logSectionCount?: number;
   /** Log margin applied to commit-list rows (Refreshing Logs row). */
   margin?: { shown: boolean; style: 'age' | 'age-abbreviated' | 'date'; details: boolean };
+  /** Ordered hook names, mirroring magit-status-sections-hook. */
+  hookNames?: string[];
+  /** Optional header families controlled by customizing knobs. */
+  showRepository?: boolean;
+  showRemote?: boolean;
+  showUser?: boolean;
 }
 
 /** Cap a change list per the buffer's file filter and list limit. */
@@ -145,17 +151,25 @@ function applyFileOpts(changes: MagitChange[], opts: StatusViewOptions): MagitCh
 export const STATUS_SECTION_HOOKS: StatusSectionHook[] = [
   {
     name: 'magit-insert-status-headers',
-    insert: repo => {
+    insert: (repo, opts) => {
       const header = new Section('header', '');
-      if (repo.HEAD) {
-        const pr = repo.HEAD.pushRemote?.remote;
-        if (pr) {
-          const same = repo.HEAD.upstream && repo.HEAD.upstream.remote === pr;
-          header.addLine(`Push:     ${pr}${same ? ' (same as upstream)' : ''}`);
-        }
-      }
+      if (repo.statusError) header.addLine(`Error:    ${repo.statusError}`, { style: 'error' });
+      if (opts.fileFilter?.length) header.addLine(`Diff:     ${opts.fileFilter.join(', ')}`);
       header.addLine(headLine(repo));
+      if (repo.HEAD?.upstream) {
+        const u = repo.HEAD.upstream;
+        header.addLine(`Upstream: ${u.remote}/${u.name}${divergence(u)}`);
+      }
+      if (repo.HEAD?.pushRemote) {
+        const p = repo.HEAD.pushRemote;
+        const same = repo.HEAD.upstream && repo.HEAD.upstream.remote === p.remote
+          && repo.HEAD.upstream.name === p.name;
+        header.addLine(`Push:     ${p.remote}/${p.name}${divergence(p)}${same ? ' (same as upstream)' : ''}`);
+      }
       if (repo.HEAD?.tag) header.addLine(`Tag:      ${repo.HEAD.tag.name}`);
+      if (opts.showRepository && repo.repositoryName) header.addLine(`Repository: ${repo.repositoryName}`);
+      if (opts.showRemote && repo.remoteName) header.addLine(`Remote:   ${repo.remoteName}`);
+      if (opts.showUser && repo.userName) header.addLine(`User:     ${repo.userName}`);
       if (repo.bisectState) header.addLine('Bisecting in progress' + (repo.bisectState.bad ? ` (bad: ${repo.bisectState.bad})` : ''));
       return header;
     },
@@ -418,7 +432,10 @@ export const STATUS_SECTION_HOOKS: StatusSectionHook[] = [
 /** Build the whole status view by running the section hooks in order. */
 export function buildStatusSections(repo: MagitRepository, viewOpts: StatusViewOptions = {}): Section[] {
   const root = new Section('root');
-  for (const hook of STATUS_SECTION_HOOKS) {
+  const hooks = viewOpts.hookNames !== undefined
+    ? viewOpts.hookNames.map(name => STATUS_SECTION_HOOKS.find(h => h.name === name)).filter(Boolean) as StatusSectionHook[]
+    : STATUS_SECTION_HOOKS;
+  for (const hook of hooks) {
     const sec = hook.insert(repo, viewOpts);
     if (sec) root.addSection(sec);
   }

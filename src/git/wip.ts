@@ -156,7 +156,13 @@ function worktreeTree(ctx: GitContext, parent: string, files: string[]): string 
     const env = { GIT_INDEX_FILE: tmp };
     if (ctx.run(['read-tree', parent], undefined, { env }).code !== 0) return undefined;
     if (files.length > 0) {
-      if (ctx.run(['update-index', '--add', '--remove', '--ignore-skip-worktree-entries', '--', ...files],
+      // Restrict explicit paths to files present in PARENT.  `--add` would
+      // turn an untracked path supplied by a caller into a WIP commit entry.
+      const listed = ctx.run(['ls-tree', '-r', '--name-only', parent, '--', ...files]);
+      if (listed.code !== 0) return undefined;
+      const tracked = listed.stdout.split('\n').map(s => s.trim()).filter(Boolean);
+      if (tracked.length === 0) return undefined;
+      if (ctx.run(['update-index', '--remove', '--ignore-skip-worktree-entries', '--', ...tracked],
         undefined, { env }).code !== 0) return undefined;
     } else if (ctx.run(['add', '-u', '.'], undefined, { env }).code !== 0) return undefined;
     const wt = ctx.run(['write-tree'], undefined, { env });

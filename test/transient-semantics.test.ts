@@ -139,6 +139,46 @@ describe('value options', () => {
     expect(executed[0]!.cmd).toBe('commit-create');
     expect(executed[0]!.args).toContain('--author=Jane <j@x>');
   });
+
+  it('accepts equals-prefixed multi-key options and removes cleared values', async () => {
+    const first = makeEngine({}, ['2024-01-01']);
+    first.engine.open('bundle-create');
+    await first.engine.handleKey('=');
+    await first.engine.handleKey('s');
+    expect(first.engine.args).toContain('--since=2024-01-01');
+
+    const second = makeEngine({}, ['']);
+    second.engine.open('bundle-create');
+    await second.engine.handleKey('=s');
+    expect(second.engine.args).not.toContain('--since=');
+  });
+
+  it('persists clearing a value option so stale config is not restored', async () => {
+    const state = new Map<string, string[]>();
+    const makePersistent = (inputs: string[]) => new TransientEngine(buildDispatch(baseEnv), {
+      execute: async () => {},
+      readInput: async () => inputs.shift() ?? '',
+      loadState: (menu, pool) => state.get(`${menu}:${pool}`),
+      saveState: (menu, pool, args) => state.set(`${menu}:${pool}`, [...args]),
+      exit: () => {},
+      refresh: () => {},
+    });
+    const first = makePersistent(['2024-01-01']);
+    first.open('bundle-create');
+    await first.handleKey('=');
+    await first.handleKey('s');
+    first.close();
+
+    const second = makePersistent(['']);
+    second.open('bundle-create');
+    expect(second.args).toContain('--since=2024-01-01');
+    await second.handleKey('=s');
+    second.close();
+
+    const third = makePersistent([]);
+    third.open('bundle-create');
+    expect(third.args).not.toContain('--since=2024-01-01');
+  });
 });
 
 describe('merged pull-or-fetch popup', () => {

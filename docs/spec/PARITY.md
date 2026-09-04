@@ -23,14 +23,14 @@ Counts below are hand-maintained and mechanically checkable per file:
 
 | Chapter            | File                                                        | implemented | partial | missing | n/a-emacs |
 |--------------------|-------------------------------------------------------------|-------------|---------|---------|-----------|
-| Interface Concepts | [interface-concepts.md](interface-concepts.md)              | 22          | 2       | 0       | 5         |
-| Inspecting         | [inspecting.md](inspecting.md)                              | 17          | 11      | 0       | 1         |
+| Interface Concepts | [interface-concepts.md](interface-concepts.md)              | 24          | 0       | 0       | 5         |
+| Inspecting         | [inspecting.md](inspecting.md)                              | 28          | 0       | 0       | 1         |
 | Manipulating       | [manipulating.md](manipulating.md)                          | 18          | 0       | 0       | 1         |
 | Transferring       | [transferring.md](transferring.md)                          | 7           | 0       | 0       | 0         |
 | Miscellaneous      | [miscellaneous.md](miscellaneous.md)                        | 11          | 0       | 0       | 2         |
-| Customizing        | [customizing.md](customizing.md)                            | 1           | 2       | 0       | 1         |
-| Plumbing           | [plumbing.md](plumbing.md)                                  | 0           | 3       | 1       | 4         |
-| **Total**          |                                                             | **76**      | **18**  | **1**    | **14**   |
+| Customizing        | [customizing.md](customizing.md)                            | 3           | 0       | 0       | 1         |
+| Plumbing           | [plumbing.md](plumbing.md)                                  | 4           | 0       | 0       | 4         |
+| **Total**          |                                                             | **95**      | **0**   | **0**    | **14**   |
 
 Review: signed off 2026-08-23, protocol v1
 

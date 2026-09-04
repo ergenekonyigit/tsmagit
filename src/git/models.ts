@@ -133,6 +133,12 @@ export interface WorktreeInfo {
 
 export interface MagitRepository {
   root: string;
+  headCommit?: string;
+  /** Optional status diagnostics/header values collected by the status probe. */
+  statusError?: string;
+  repositoryName?: string;
+  remoteName?: string;
+  userName?: string;
   HEAD?: MagitBranch;
   workingTreeChanges: MagitChange[];
   indexChanges: MagitChange[];

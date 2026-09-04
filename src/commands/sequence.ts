@@ -208,8 +208,8 @@ export function bisectStart(ctx: GitContext, bad?: string, good?: string): numbe
   return ctx.run(['bisect', 'start', ...(bad ? [bad] : []), ...(good ? [good] : [])]).code;
 }
 
-export function bisectMark(ctx: GitContext, mark: 'good' | 'bad' | 'skip'): number {
-  return ctx.run(['bisect', mark]).code;
+export function bisectMark(ctx: GitContext, mark: 'good' | 'bad' | 'skip', ref?: string): number {
+  return ctx.run(['bisect', mark, ...(ref ? [ref] : [])]).code;
 }
 
 export function bisectReset(ctx: GitContext): number {

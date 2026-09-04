@@ -46,6 +46,7 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
         { kind: 'submenu', key: 'D', description: 'Diff (change)', menu: 'diff-refresh' },
         { kind: 'submenu', key: 'E', description: 'Ediffing', menu: 'ediff' },
         { kind: 'submenu', key: 'f', description: 'Fetching', menu: 'fetch', when: () => !env.pullOrFetch },
+        { kind: 'submenu', key: 'C-f', description: 'File commands', menu: 'file-dispatch' },
         { kind: 'submenu', key: 'F', description: env.pullOrFetch ? 'Pull and fetch' : 'Pulling', menu: 'pull' },
         { kind: 'command', key: 'g', description: 'Refresh current buffer', command: 'refresh' },
         { kind: 'command', key: 'G', description: 'Refresh all buffers', command: 'refresh-all' },
@@ -88,6 +89,47 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
         { kind: 'command', key: 'k', description: 'Discard', command: 'discard' },
         { kind: 'command', key: 'x', description: 'Reset quickly', command: 'reset-quickly' },
         { kind: 'command', key: 'q', description: 'Bury / quit buffer', command: 'quit' },
+      ],
+    },
+  ]);
+
+  menus['file-dispatch'] = m('file-dispatch', 'File commands', [
+    {
+      columns: 2,
+      bindings: [
+        { kind: 'command', key: 's', description: 'Stage file', command: 'file-stage' },
+        { kind: 'command', key: 'u', description: 'Unstage file', command: 'file-unstage' },
+        { kind: 'command', key: 'k', description: 'Discard/delete file', command: 'file-discard' },
+        { kind: 'command', key: 'd', description: 'Diff file', command: 'file-diff' },
+        { kind: 'command', key: 'l', description: 'Log file', command: 'file-log' },
+        { kind: 'command', key: 'b', description: 'Blame file', command: 'file-blame' },
+        { kind: 'submenu', key: 'B', description: 'Blame options', menu: 'blame' },
+        { kind: 'command', key: 'c', description: 'Checkout file', command: 'file-checkout' },
+      ],
+    },
+  ]);
+
+  menus['blame'] = m('blame', 'Blaming', [
+    {
+      columns: 2,
+      title: 'Arguments',
+      bindings: [
+        { kind: 'argument', key: '-w', description: 'Ignore whitespace', arg: '-w' },
+        { kind: 'argument', key: '-r', description: 'Show root commits', arg: '--root' },
+        { kind: 'argument', key: '-P', description: 'First parent only', arg: '--first-parent' },
+        { kind: 'argument', key: '-M', description: 'Detect moved lines', arg: '-M' },
+        { kind: 'argument', key: '-C', description: 'Detect copied lines', arg: '-C' },
+      ],
+    },
+    {
+      columns: 2,
+      title: 'Actions',
+      bindings: [
+        { kind: 'command', key: 'b', description: 'Addition', command: 'blame-addition' },
+        { kind: 'command', key: 'r', description: 'Removal', command: 'blame-removal' },
+        { kind: 'command', key: 'f', description: 'Reverse', command: 'blame-reverse' },
+        { kind: 'command', key: 'e', description: 'Echo', command: 'blame-echo' },
+        { kind: 'command', key: 'q', description: 'Quit blame', command: 'blame-quit' },
       ],
     },
   ]);
@@ -200,6 +242,14 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
     {
       columns: 2,
       bindings: [
+        { kind: 'option', key: '-o', description: 'Origin name', arg: '--origin=' },
+        { kind: 'option', key: '-b', description: 'Checkout branch', arg: '--branch=' },
+        { kind: 'option', key: '-c', description: 'Clone config', arg: '--config=' },
+        { kind: 'argument', key: '-r', description: 'Recurse submodules', arg: '--recurse-submodules' },
+        { kind: 'argument', key: '-T', description: 'No tags', arg: '--no-tags' },
+        { kind: 'option', key: '-G', description: 'Separate git dir', arg: '--separate-git-dir=' },
+        { kind: 'option', key: '-R', description: 'Reference repository', arg: '--reference=' },
+        { kind: 'argument', key: '-D', description: 'Dissociate reference', arg: '--dissociate' },
         { kind: 'command', key: 'C', description: 'regular', command: 'clone-regular' },
         { kind: 'command', key: 's', description: 'shallow', command: 'clone-shallow' },
         { kind: 'command', key: '>', description: 'sparse', command: 'clone-sparse' },
@@ -430,6 +480,9 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
         { kind: 'command', key: 'H', description: 'reflog HEAD', command: 'reflog-head' },
         { kind: 'command', key: 's', description: 'shortlog', command: 'shortlog' },
         { kind: 'command', key: 'o', description: 'other revs', command: 'log-other' },
+        { kind: 'command', key: 'B', description: 'matching branches', command: 'log-matching-branches' },
+        { kind: 'command', key: 'T', description: 'matching tags', command: 'log-matching-tags' },
+        { kind: 'command', key: 'm', description: 'merged', command: 'log-merged' },
       ],
     },
     {
@@ -694,7 +747,6 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
     {
       columns: 1,
       title: 'Configure local settings',
-      when: () => !notesMerging(),
       bindings: [
         { kind: 'command', key: 'c', description: 'core.notesRef', command: 'notes-var-local-ref' },
         { kind: 'command', key: 'd', description: 'notes.displayRef', command: 'notes-var-local-display' },
@@ -703,7 +755,6 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
     {
       columns: 1,
       title: 'Configure global settings',
-      when: () => !notesMerging(),
       bindings: [
         { kind: 'command', key: 'C', description: 'core.notesRef', command: 'notes-var-global-ref' },
         { kind: 'command', key: 'D', description: 'notes.displayRef', command: 'notes-var-global-display' },
@@ -1174,6 +1225,7 @@ export function buildDispatch(env: TransientEnv): Record<string, Menu> {
         { kind: 'command', key: 'm', description: 'git mergetool', command: 'spawn-mergetool' },
         { kind: 'command', key: 'V', description: 'version info', command: 'version' },
         { kind: 'command', key: 'd', description: 'Toggle Git debug (stderr of failed value runs)', command: 'toggle-git-debug' },
+        { kind: 'command', key: 'v', description: 'Toggle verbose refresh', command: 'toggle-verbose-refresh' },
       ],
     },
   ]);

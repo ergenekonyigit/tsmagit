@@ -33,6 +33,8 @@ export class Section {
   parent?: Section;
   /** Inserting hook/command name for `H` introspection. */
   hookName?: string;
+  /** Semantic face for the section heading (defaults to `header`). */
+  headerStyle?: string;
 
   constructor(
     public type: string,
@@ -93,11 +95,11 @@ export function flatten(root: Section): Row[] {
     if (s.hidden && !s.isRoot) {
       // hidden sections still show their header as one collapsible row
       const p = [...path, s];
-      if (s.header !== '') emit({ text: s.header, style: 'header', section: s, path: p });
+      if (s.header !== '') emit({ text: s.header, style: s.headerStyle ?? 'header', section: s, path: p });
       return;
     }
     const p2 = [...path, s];
-    if (s.header !== '') emit({ text: s.header, style: 'header', value: s.value, section: s, path: p2 });
+    if (s.header !== '') emit({ text: s.header, style: s.headerStyle ?? 'header', value: s.value, section: s, path: p2 });
     for (const l of s.lines) emit({ text: l.text, style: l.style, value: l.value, action: l.action, section: s, path: p2 });
     for (const c of s.children) walk(c, p2);
   };

@@ -67,7 +67,7 @@ function renderPrompt(req: ConfirmRequest): string {
 
 /** The gate. Declining aborts the whole batch (returns false). */
 export async function confirmAction(ui: ConfirmUi, cfg: ConfirmConfig, req: ConfirmRequest): Promise<boolean> {
-  if (req.action && cfg.noConfirm.has(req.action)) return true;
+  if (req.action && (cfg.noConfirm.has(req.action) || cfg.noConfirm.has('*'))) return true;
   const prompt = renderPrompt(req);
   const slow = req.action !== undefined && cfg.slowConfirm.has(req.action);
   const ok = slow ? await ui.typedConfirm(prompt) : await ui.confirm(prompt);

@@ -142,14 +142,29 @@ export interface DiffBufferSpec {
   args: string[];
 }
 
+export interface DiffRenderOptions {
+  highlightTrailing?: boolean;
+  highlightIndentation?: boolean;
+  useIndicatorFaces?: boolean;
+  fontifyHunk?: boolean;
+  tabWidth?: number;
+  statLines?: string[];
+}
+
 /**
  * Build diff-mode sections from parsed output. File/hunk values mirror the
  * status-buffer shapes ({change,kind} / {hunk}) so shared commands work.
  */
-export function buildDiffSections(files: ParsedFile[], kind: DiffType): Section {
+export function buildDiffSections(files: ParsedFile[], kind: DiffType, opts: DiffRenderOptions = {}): Section {
   const root = new Section('root');
   const bufSec = new Section(kind === 'staged' ? 'diffstaged' : kind === 'unstaged' ? 'diff' : 'diffscope', '');
   root.addSection(bufSec);
+  if (opts.statLines?.length) {
+    const stat = new Section('diffstat', 'Diffstat:');
+    stat.headerStyle = 'hunk-heading';
+    for (const line of opts.statLines) stat.addLine(line);
+    bufSec.addSection(stat);
+  }
   if (files.length === 0) bufSec.addLine('(no changes)', { style: 'dim' });
   const changeKind = kind === 'staged' ? 'staged' : kind === 'unstaged' ? 'unstaged' : undefined;
   for (const f of files) {
@@ -165,9 +180,11 @@ export function buildDiffSections(files: ParsedFile[], kind: DiffType): Section 
     } else {
       for (const h of f.hunks) {
         const hs = new Section('hunk', h.diff.split('\n')[0]!, { file: f.file, hunk: h });
+        hs.headerStyle = opts.fontifyHunk ? 'hunk-heading' : 'diff-hunk';
         for (const line of h.diff.split('\n').slice(1)) {
-          const style = line.startsWith('+') ? 'diff-add' : line.startsWith('-') ? 'diff-del' : undefined;
-          hs.addLine(line, { style, value: { file: f.file, hunk: h, line } });
+          const rendered = opts.tabWidth && opts.tabWidth > 0 ? expandTabs(line, opts.tabWidth) : line;
+          const style = diffLineStyle(rendered, opts);
+          hs.addLine(rendered, { style, value: { file: f.file, hunk: h, line } });
         }
         fileSec.addSection(hs);
       }
@@ -175,6 +192,34 @@ export function buildDiffSections(files: ParsedFile[], kind: DiffType): Section 
     bufSec.addSection(fileSec);
   }
   return root;
+}
+
+function diffLineStyle(line: string, opts: DiffRenderOptions): string | undefined {
+  if (opts.highlightTrailing && /[ \t]+$/.test(line)) return 'diff-whitespace';
+  if (line.startsWith('+') && !line.startsWith('+++')) {
+    return opts.useIndicatorFaces ? 'diff-indicator-add' : 'diff-add';
+  }
+  if (line.startsWith('-') && !line.startsWith('---')) {
+    return opts.useIndicatorFaces ? 'diff-indicator-del' : 'diff-del';
+  }
+  if (opts.highlightIndentation && /^[+\-]?\s+\S/.test(line)) return 'diff-indent';
+  return undefined;
+}
+
+function expandTabs(line: string, tabWidth: number): string {
+  let column = 0;
+  let out = '';
+  for (const char of line) {
+    if (char === '\t') {
+      const spaces = tabWidth - (column % tabWidth);
+      out += ' '.repeat(spaces);
+      column += spaces;
+    } else {
+      out += char;
+      column += 1;
+    }
+  }
+  return out;
 }
 
 function wordFor(f: ParsedFile): string {

@@ -24,9 +24,31 @@ export class MagitBuffer {
   constructor(public mode: BufferMode, public name: string) {}
 
   setRoot(root: Section): void {
+    const oldVisibility = this.visibilityByPath(this.root);
     this.root = root;
+    this.applyVisibilityByPath(root, oldVisibility);
     this.rows = flatten(root);
     this.clampCursor();
+  }
+
+  /** Preserve user-collapsed sections across a refresh by structural path. */
+  private visibilityByPath(root: Section): Map<string, boolean> {
+    const out = new Map<string, boolean>();
+    const walk = (section: Section, path: string) => {
+      out.set(path, section.hidden);
+      section.children.forEach((child, index) => walk(child, `${path}/${index}:${child.type}`));
+    };
+    walk(root, `0:${root.type}`);
+    return out;
+  }
+
+  private applyVisibilityByPath(root: Section, old: Map<string, boolean>): void {
+    const walk = (section: Section, path: string) => {
+      const previous = old.get(path);
+      if (previous !== undefined) section.hidden = previous;
+      section.children.forEach((child, index) => walk(child, `${path}/${index}:${child.type}`));
+    };
+    walk(root, `0:${root.type}`);
   }
 
   refreshRows(): void {

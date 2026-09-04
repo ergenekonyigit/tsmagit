@@ -179,8 +179,9 @@ mergetool is required regardless by `[MAP:ediff]`.
 ### `[MAP:trash]` — Deletion target
 
 Unlink (plain delete) is default-on; freedesktop Trash support sits behind a config
-knob for parity users. Deliberate divergence from magit's trash-by-default
-(`magit-delete-by-moving-to-trash` = t), noted per affected row.
+knob for parity users. The configured Trash target is honored while preserving
+the port's default. This remains a deliberate divergence from magit's
+trash-by-default (`magit-delete-by-moving-to-trash` = t).
 
 ## Point rulings
 
@@ -188,7 +189,7 @@ One-off rulings that are not categories:
 
 - Commit-message ring, pseudo-header inserters, style-convention nagging: `n/a-emacs`.
 - `trace-definition` (symbol at point needs a language engine): `n/a-emacs`;
-  `edit-hunk-commit` rides the existing interactive-rebase machinery (row `partial`).
+  `edit-hunk-commit` rides the existing interactive-rebase machinery (implemented).
 - `request-pull`: capture `git request-pull` output into the viewer; email
   composition dropped.
 - Git-hook→emacsclient bridge (`magit-run-hooks-from-githooks`): dropped; the

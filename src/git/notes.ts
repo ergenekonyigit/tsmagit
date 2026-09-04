@@ -7,7 +7,7 @@ import { GitContext } from '../commands/context';
 /** The effective notes ref: --ref override > core.notesRef > default [lisp]. */
 export function notesRef(ctx: GitContext, override?: string): string {
   if (override) return prefixNotesRef(override);
-  return ctx.config('core.notesRef') ?? 'refs/notes/commits';
+  return prefixNotesRef(ctx.config('core.notesRef') ?? 'refs/notes/commits');
 }
 
 /** "refs/notes/x" stays; bare names land under refs/notes/ [lisp]. */
@@ -21,7 +21,10 @@ export function prefixNotesRef(ref: string): string {
  * magit-notes-merging-p). Drives the transient group swap.
  */
 export function mergingP(ctx: GitContext): boolean {
-  const dir = path.join(ctx.repoRoot, '.git', 'NOTES_MERGE_WORKTREE');
+  const gitPath = ctx.run(['rev-parse', '--git-path', 'NOTES_MERGE_WORKTREE']);
+  const dir = gitPath.code === 0
+    ? path.resolve(ctx.repoRoot, gitPath.stdout.trim())
+    : path.join(ctx.repoRoot, '.git', 'NOTES_MERGE_WORKTREE');
   try {
     return fs.readdirSync(dir).some(f => !f.startsWith('.'));
   } catch {

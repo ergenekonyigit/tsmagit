@@ -20,6 +20,8 @@ export interface RefsOpts {
   focus: string;
   /** magit-refs-show-commit-count: which rows get ahead/behind counts. */
   showCommitCount: 'all' | 'branch' | 'none';
+  /** Ordered hook names, mirroring magit-refs-sections-hook. */
+  hookNames?: string[];
 }
 
 export interface AheadBehind { ahead: number; behind: number }
@@ -35,9 +37,39 @@ export function aheadBehind(ctx: GitContext, focus: string, ref: string): AheadB
 function focusMarker(ab: AheadBehind | undefined, isFocus: boolean, width = 5): string {
   if (isFocus) return '*'.padEnd(width);
   if (!ab) return ' '.padEnd(width);
-  if (ab.ahead > 0) return `${ab.ahead}<`.padEnd(width);
+  if (ab.ahead > 0) return `<${ab.ahead}`.padEnd(width);
   if (ab.behind > 0) return `${ab.behind}>`.padEnd(width);
   return '='.padEnd(width);
+}
+
+function tipSummary(ctx: GitContext, ref: string): string {
+  const r = ctx.run(['show', '-s', '--format=%s', ref]);
+  return r.code === 0 ? r.stdout.trim() : '';
+}
+
+function countColumn(
+  repo: MagitRepository,
+  focus: string,
+  isFocus: boolean,
+  ab: AheadBehind | undefined,
+  show: boolean,
+): string {
+  if (!show) return '';
+  if (isFocus) return focus === 'HEAD' || focus === repo.HEAD?.name ? '@@' : '#';
+  if (!ab) return '';
+  return String(ab.ahead);
+}
+
+function upstreamText(ctx: GitContext, branch: string): string {
+  const remote = ctx.config(`branch.${branch}.remote`);
+  const merge = ctx.config(`branch.${branch}.merge`);
+  if (!remote || !merge) return '';
+  const target = merge.replace(/^refs\/heads\//, '');
+  const short = remote === '.' ? target : `${remote}/${target}`;
+  if (remote === '.') return ` ${short}`;
+  const ab = aheadBehind(ctx, branch, short);
+  const count = ab.ahead === 0 && ab.behind === 0 ? '=' : `${ab.ahead}>${ab.behind}<`;
+  return ` ${short} [${count}]`;
 }
 
 /**
@@ -50,9 +82,10 @@ export function buildRefsSections(
   opts: RefsOpts,
 ): Section {
   const root = new Section('root');
+  const hasHook = (name: string): boolean => !opts.hookNames || opts.hookNames.includes(name);
   const head = new Section('refs-head', `Refs (${opts.focus}):`);
   head.hookName = 'magit-show-refs';
-  root.addSection(head);
+  if (hasHook('magit-show-refs')) root.addSection(head);
 
   const width = Math.max(10, ...repo.branches.map(b => b.name.length)) + 2;
 
@@ -60,20 +93,24 @@ export function buildRefsSections(
   const localSec = new Section('branches', 'Local branches:');
   localSec.hookName = 'magit-insert-local-branches';
   for (const b of repo.branches) {
-    const isFocus = b.name === opts.focus || `refs/heads/${b.name}` === opts.focus;
+    if (!hasHook('magit-insert-local-branch')) continue;
+    const isFocus = b.name === opts.focus || `refs/heads/${b.name}` === opts.focus
+      || (opts.focus === 'HEAD' && b.name === repo.HEAD?.name);
     const ab = !isFocus && opts.showCommitCount !== 'none'
       ? aheadBehind(ctx, opts.focus, b.name)
       : undefined;
     const sec = new Section('branch',
-      `${focusMarker(ab, isFocus)}${b.name.padEnd(width)}${(b.commit ?? '').slice(0, 7)}`,
+      `${focusMarker(ab, isFocus)}${b.name.padEnd(width)}${(b.commit ?? '').slice(0, 7)} ${tipSummary(ctx, b.name)}${upstreamText(ctx, b.name)} ${countColumn(repo, opts.focus, isFocus, ab, opts.showCommitCount === 'branch')}`.trimEnd(),
       { ref: b, kind: 'local', ab });
     sec.hookName = 'magit-insert-local-branch';
+    sec.headerStyle = isFocus ? 'current-branch' : 'local-branch';
     localSec.addSection(sec);
   }
-  root.addSection(localSec);
+  if (hasHook('magit-insert-local-branches')) root.addSection(localSec);
 
   // Remote branches grouped per remote (magit-insert-remote-branches)
   for (const remote of repo.remotes) {
+    if (!hasHook('magit-insert-remote-branches')) continue;
     const rs = new Section('remotes', `Remote branches (${remote.name}):`);
     rs.hookName = 'magit-insert-remote-branches';
     for (const rb of remote.branches) {
@@ -82,10 +119,12 @@ export function buildRefsSections(
       const ab = !isFocus && opts.showCommitCount !== 'none'
         ? aheadBehind(ctx, opts.focus, rb.name)
         : undefined;
+      if (!hasHook('magit-insert-remote-branch')) continue;
       const sec = new Section('branch',
-        `${focusMarker(ab, isFocus)}${shortName.padEnd(width)}${(rb.commit ?? '').slice(0, 7)}`,
+        `${focusMarker(ab, isFocus)}${shortName.padEnd(width)}${(rb.commit ?? '').slice(0, 7)} ${tipSummary(ctx, rb.name)} ${countColumn(repo, opts.focus, isFocus, ab, opts.showCommitCount === 'branch')}`.trimEnd(),
         { ref: rb, kind: 'remote', ab });
       sec.hookName = 'magit-insert-remote-branch';
+      sec.headerStyle = isFocus ? 'current-branch' : 'remote-branch';
       rs.addSection(sec);
     }
     root.addSection(rs);
@@ -95,14 +134,16 @@ export function buildRefsSections(
   const tags = new Section('tags', 'Tags:');
   tags.hookName = 'magit-insert-tags';
   for (const t of repo.tags) {
+    if (!hasHook('magit-insert-tag')) continue;
     const ab = opts.showCommitCount === 'all' ? aheadBehind(ctx, opts.focus, t.name) : undefined;
     const sec = new Section('tag',
-      `${focusMarker(opts.showCommitCount === 'all' ? ab : undefined, false)}${t.name.padEnd(width)}${(t.commit ?? '').slice(0, 7)}`,
+      `${focusMarker(opts.showCommitCount === 'all' ? ab : undefined, false)}${t.name.padEnd(width)}${(t.commit ?? '').slice(0, 7)} ${tipSummary(ctx, t.name)} ${countColumn(repo, opts.focus, false, ab, opts.showCommitCount === 'all')}`.trimEnd(),
       { ref: t, kind: 'tag', ab });
     sec.hookName = 'magit-insert-tag';
+    sec.headerStyle = 'tag';
     tags.addSection(sec);
   }
-  root.addSection(tags);
+  if (hasHook('magit-insert-tags')) root.addSection(tags);
   return root;
 }
 

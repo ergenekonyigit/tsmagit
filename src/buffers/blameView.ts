@@ -12,6 +12,9 @@ export interface BlameChunk {
   startLine: number;
 }
 
+export type BlameStyle = 'headings' | 'highlight' | 'lines';
+export type BlameKind = 'addition' | 'removal' | 'reverse' | 'echo';
+
 /** Parse `git blame -p` output into ordered chunks. */
 export function parseBlamePorcelain(out: string): BlameChunk[] {
   const lines = out.replace(/\n$/, '').split('\n');
@@ -55,7 +58,9 @@ export function parseBlamePorcelain(out: string): BlameChunk[] {
   return chunks;
 }
 
-export function buildBlameSections(chunks: BlameChunk[], file: string, rev: string): Section {
+export function buildBlameSections(
+  chunks: BlameChunk[], file: string, rev: string, style: BlameStyle = 'headings',
+): Section {
   const root = new Section('root');
   const info = new Section('blame-info', `Blame ${rev}:${file}`);
   root.addSection(info);
@@ -64,7 +69,13 @@ export function buildBlameSections(chunks: BlameChunk[], file: string, rev: stri
     const sec = new Section('blame-chunk',
       `${c.hash.slice(0, 7)} ${c.author.slice(0, 16).padEnd(16)}${age.padStart(5)} (${c.lines.length})`,
       { ...c, file, rev });
-    for (const l of c.lines) sec.addLine(`  ${l}`);
+    sec.headerStyle = style === 'highlight' ? 'current-branch' : 'header';
+    for (let i = 0; i < c.lines.length; i++) {
+      const prefix = style === 'lines' ? `${String(c.startLine + i).padStart(5)} ` : '  ';
+      sec.addLine(`${prefix}${c.lines[i]}`, {
+        style: style === 'highlight' && i === 0 ? 'region' : style === 'highlight' ? 'dim' : undefined,
+      });
+    }
     info.addSection(sec);
   }
   return root;

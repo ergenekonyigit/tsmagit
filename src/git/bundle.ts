@@ -49,21 +49,71 @@ export function isTrackingMessage(message: string | undefined): boolean {
   return !!message && message.startsWith(MARKER);
 }
 
-/** Lenient parse of the tracking body; undefined when the tag isn't one. */
+type SExpr = string | SExpr[];
+
+/** Parse the small alist-shaped expression used by Magit's tag message. */
+function readSExpr(input: string): SExpr | undefined {
+  let index = 0;
+  const skipSpace = () => {
+    while (/\s/.test(input[index] ?? '')) index++;
+  };
+  const parse = (): SExpr | undefined => {
+    skipSpace();
+    const ch = input[index];
+    if (ch === '(') {
+      index++;
+      const values: SExpr[] = [];
+      while (true) {
+        skipSpace();
+        if (input[index] === ')') { index++; return values; }
+        if (index >= input.length) return undefined;
+        if (input[index] === '.') { index++; continue; } // dotted alist pair
+        const value = parse();
+        if (value === undefined) return undefined;
+        values.push(value);
+      }
+    }
+    if (ch === '"') {
+      index++;
+      let value = '';
+      while (index < input.length) {
+        const next = input[index++]!;
+        if (next === '"') return value;
+        if (next === '\\' && index < input.length) {
+          const escaped = input[index++]!;
+          value += escaped === 'n' ? '\n' : escaped === 'r' ? '\r' : escaped === 't' ? '\t' : escaped;
+        } else value += next;
+      }
+      return undefined;
+    }
+    const start = index;
+    while (index < input.length && !/[\s()]/.test(input[index]!)) index++;
+    return index > start ? input.slice(start, index) : undefined;
+  };
+  return parse();
+}
+
+/** Lenient parse of the tracking body; accepts dotted and proper alists. */
 export function parseTrackingMeta(message: string | undefined): TrackedBundle | undefined {
   if (!isTrackingMessage(message)) return undefined;
-  const body = message!.slice(MARKER.length);
-  const str = (name: string): string | undefined => {
-    const m = new RegExp(`\\(${name} \\. "((?:[^"\\\\]|\\\\.)*)"\\)`).exec(body);
-    return m?.[1]?.replace(/\\(.)/g, '$1');
+  const expression = readSExpr(message!.slice(MARKER.length));
+  if (!Array.isArray(expression)) return undefined;
+  const rowFor = (name: string): SExpr[] | undefined => {
+    const row = expression.find(item => Array.isArray(item) && item[0] === name);
+    return Array.isArray(row) ? row : undefined;
+  };
+  const stringValue = (name: string): string | undefined => {
+    const value = rowFor(name)?.[1];
+    return typeof value === 'string' ? value : undefined;
   };
   const list = (name: string): string[] => {
-    const m = new RegExp(`\\(${name} \\. \\(([^)]*)\\)\\)`).exec(body);
-    if (!m) return [];
-    return [...m[1]!.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map(x => x[1]!.replace(/\\(.)/g, '$1'));
+    const row = rowFor(name);
+    if (!row) return [];
+    const values = row.length === 2 && Array.isArray(row[1]) ? row[1] : row.slice(1);
+    return values.filter((item): item is string => typeof item === 'string');
   };
-  const file = str('file');
-  const branch = str('branch');
+  const file = stringValue('file');
+  const branch = stringValue('branch');
   if (!file || !branch) return undefined;
   return { file, branch, refs: list('refs'), args: list('args') };
 }
