@@ -3,10 +3,7 @@
 Manual source: magit.texi lines 2519–5561 (`@node Inspecting`; also covers
 Creating/Cloning Repository, which the texi physically places under the Manipulating
 chapter — kept here per this matrix's charter, refs use their true heading paths).
-Diff-dwim table and canonical status order come from
-`.scratch/magit-parity/issues/19-research-diff-dwim-status-order.md`;
-`[MAP:*]` tags cite [terminal-mappings.md](terminal-mappings.md);
-audit references are `.scratch/magit-parity/issues/01-research-audit-tsmagit-surface.md`.
+`[MAP:*]` tags cite [terminal-mappings.md](terminal-mappings.md).
 The "Visiting Files and Blobs" section intro is purely taxonomic and is represented
 by its two subsections.
 

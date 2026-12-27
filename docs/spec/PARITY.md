@@ -37,7 +37,7 @@ Review: signed off 2026-08-23, protocol v1
 ## Out of scope
 
 - **Getting Started**: tutorial walkthrough; every normative step is already specified by a
-  chapter-matrix row (ruled by [ticket 20](../../.scratch/magit-parity/issues/20-grill-getting-started-treatment.md)).
+  chapter-matrix row.
 - **Introduction & Installation**: history and install docs; npm packaging exists.
 - **Debugging Tools**: magit's own debug machinery, irrelevant to a port.
 - **Ediff UI internals**: ediff flows are specified as `$EDITOR`-based terminal flows inside `inspecting.md`, not as ediff internals.

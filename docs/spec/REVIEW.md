@@ -43,8 +43,6 @@ On approval:
 
 - Add one line under the `## Chapters` table in `docs/spec/PARITY.md`:
   `Review: signed off <YYYY-MM-DD>, protocol v1`.
-- Append a one-line context pointer to the map's Decisions-so-far
-  (`.scratch/magit-parity/map.md`).
 
 No per-file headers: the index carries the status for all chapters.
 

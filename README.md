@@ -9,6 +9,8 @@ on the thing at point.
 
 ## Install
 
+Requires **Node.js >= 18** and **git** on your `PATH`.
+
 ```bash
 npm install -g tsmagit
 ```
@@ -22,6 +24,7 @@ npx tsmagit
 ### From source
 
 ```bash
+git clone https://github.com/ergenekonyigit/tsmagit.git
 cd tsmagit
 npm install
 npm run build
@@ -118,4 +121,4 @@ against bare remotes, worktrees, notes and .gitignore handling.
 
 ## License
 
-GPL-3.0-or-later (matches magit's license; this is a behavioral port of its UX).
+[GPL-3.0-or-later](LICENSE) (matches magit's license; this is a behavioral port of its UX).

@@ -1,8 +1,7 @@
 # Interface Concepts — parity matrix
 
 Manual source: magit.texi lines 537–2519 (`@node Interface Concepts`).
-Emacs-coupled rulings cite the `[MAP:*]` tags of [terminal-mappings.md](terminal-mappings.md);
-audit references are `.scratch/magit-parity/issues/01-research-audit-tsmagit-surface.md`.
+Emacs-coupled rulings cite the `[MAP:*]` tags of [terminal-mappings.md](terminal-mappings.md).
 
 | Manual ref | Section | Commands · Keys | Behavior / dwim | Status | Notes |
 |------------|---------|-----------------|-----------------|--------|-------|

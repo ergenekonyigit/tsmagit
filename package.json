@@ -17,6 +17,7 @@
   "files": [
     "bin/",
     "dist/",
+    "LICENSE",
     "README.md"
   ],
   "scripts": {
@@ -28,6 +29,14 @@
   },
   "engines": {
     "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ergenekonyigit/tsmagit.git"
+  },
+  "homepage": "https://github.com/ergenekonyigit/tsmagit#readme",
+  "bugs": {
+    "url": "https://github.com/ergenekonyigit/tsmagit/issues"
   },
   "license": "GPL-3.0-or-later",
   "devDependencies": {

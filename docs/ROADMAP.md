@@ -1,9 +1,7 @@
 # tsmagit implementation roadmap
 
 Chapter-order milestone backlog derived from the signed-off parity spec
-(`docs/spec/PARITY.md`, protocol v1, signed off 2026-08-23). Ruled in kickoff
-ticket [Define the development-ordering milestone backlog]
-(`.scratch/magit-kickoff/issues/02-grill-dev-ordering-backlog.md`).
+(`docs/spec/PARITY.md`, protocol v1, signed off 2026-08-23).
 
 Each milestone names the spec rows it closes, the foundational machinery it
 builds first, and the **tracer bullet** a code session starts with. Sign-off row
@@ -16,7 +14,6 @@ No spec rows close. Delete `src/ui/app.ts` plus its exclusive subtree
 (`src/ui/buffer.ts`, `src/ui/io.ts`, `src/ui/menu.ts`, `src/views/statusView.ts`,
 `src/commands/gitCommands.ts`); strip `src/cli.ts` to the app-independent
 `init`/`clone` subcommands; drop `package.json` `scripts.start`.
-Ruling: `.scratch/magit-kickoff/issues/01-grill-legacy-app-fate.md`.
 
 Tracer: **`bin/tsmagit.js` is the sole entry point and the full test suite is green.**
 
@@ -32,11 +29,9 @@ region · Additional Completion Options · Git Process Status.
 
 Machinery first: section type-keymap and region/selection model; named views
 ([MAP:views]); transient level/predicate/incompatible semantics including the
-merged `magit-pull-or-fetch` popup (`.scratch/magit-kickoff/research/transient-levels.md`);
-confirmation framework and prompt wordings
-(`.scratch/magit-kickoff/research/prompt-wordings.md`); process log
-([MAP:process], `.scratch/magit-kickoff/research/process-buffer.md`);
-completion pick lists ([MAP:completion]).
+merged `magit-pull-or-fetch` popup ([MAP:transient]);
+confirmation framework and prompt wordings ([MAP:confirm]); process log
+([MAP:process]); completion pick lists ([MAP:completion]).
 
 Tracer: **`$` process-log view end-to-end** — process sections, view stack,
 footer indicator, async runner streaming output inline.
@@ -98,5 +93,5 @@ Tracer: **safety confirmation gate driving a themed status view.**
 All 94 actionable rows are targeted. Row-level omissions are decided only during
 execution and recorded as explicit spec amendments (counts stay honest).
 Already-fixed in-row omissions: transient levels 5–7/0 entries
-(`research/transient-levels.md`) and tooltip-dependent process-buffer affordances
+([MAP:transient]) and tooltip-dependent process-buffer affordances
 ([MAP:process]).

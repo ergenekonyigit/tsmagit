@@ -19,7 +19,7 @@ bindings and dwim behaviors are packed into its row; the row carries exactly one
 - **Manual ref**: full heading path using exact texi heading text
   (`Chapter › Section › Subsection`) — re-check by grepping the heading text in the texi.
 - **Notes**: inline only, ≈3 sentences max; include `src/...` pointers where known.
-  Longer design questions graduate to a `.scratch/` ticket instead of growing here.
+  Longer design questions graduate to a GitHub issue instead of growing here.
 - Status cells are written exactly as ` implemented |` etc. so counts stay mechanically
   checkable: `rg -c '\| partial \|' <file>`.
 

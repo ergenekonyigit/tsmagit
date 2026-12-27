@@ -3,10 +3,8 @@
 Manual source: magit.texi lines 8284–8918 (`@node Transferring` … before Miscellaneous).
 The cross-cutting "Two Remotes" concepts live in Manipulating › Branching and are matrixed
 in [manipulating.md](manipulating.md); their refspec consequences appear in the Pushing row below.
-Lisp-sourced suffixes/args and manual-drift resolutions come from
-`.scratch/magit-parity/issues/05-research-transferring-inventory.md` (`[lisp]` there);
+Lisp-sourced suffixes/args and manual-drift resolutions follow Magit 4.7.0 lisp (`[lisp]`);
 confirmation-prompt wordings and gating are ruled by [MAP:confirm];
-audit references are `.scratch/magit-parity/issues/01-research-audit-tsmagit-surface.md`;
 `[MAP:*]` tags cite [terminal-mappings.md](terminal-mappings.md).
 
 | Manual ref | Section | Commands · Keys | Behavior / dwim | Status | Notes |

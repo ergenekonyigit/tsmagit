@@ -1,7 +1,6 @@
 # Terminal mappings
 
-How Emacs-coupled magit behaviors translate into tsmagit's terminal environment.
-Ruled by [Decide terminal mappings for Emacs-specific behaviors](../../.scratch/magit-parity/issues/10-grill-terminal-mappings-for-emacs-behaviors.md);
+How Emacs-coupled magit behaviors translate into tsmagit's terminal environment;
 standing preference operationalized here: `$EDITOR` handoff + built-in overlays,
 hunk.dev-inspired idioms where useful.
 
@@ -90,8 +89,7 @@ without blocking.
 ### `[MAP:confirm]` — Confirmation & prompt wordings
 
 Destructive-action gating ports magit's framework verbatim. Prompt wordings are
-adopted exactly as in 4.7.0 lisp (inventory:
-`.scratch/magit-kickoff/research/prompt-wordings.md`) — trailing `? `,
+adopted exactly as in Magit 4.7.0 lisp — trailing `? `,
 sentence spacing and capitalization included; face-driven emphasis (bold `Hard
 reset`) renders as a style token, never altered text. Upstream wording quirks
 are kept until amended here; deviations require a spec amendment, not silent
@@ -124,8 +122,7 @@ default prefix level (4) plus every dynamic predicate gate that flips groups —
 merge/rebase/cherry-pick/am/bisect in-progress states, current-branch/
 current-remote presence, configure-scope gating, and the merged pull+fetch
 groups. Levels 5–7 "expert" suffixes and level-0 never-shown entries (~20 across
-all popups; enumerated per popup in
-`.scratch/magit-kickoff/research/transient-levels.md`) are omitted from v1
+all popups) are omitted from v1
 pick-lists and documented as future extensions. `:incompatible` declarations —
 pull (`--ff-only` vs any `--rebase=*`), merge (`--ff-only` vs `--no-ff`),
 cherry-pick (`--ff` vs `-x`), log (`--merges` vs `--no-merges`), patch

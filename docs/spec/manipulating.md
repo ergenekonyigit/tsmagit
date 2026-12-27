@@ -3,11 +3,9 @@
 Manual source: magit.texi lines 5563–8283 (`@node Manipulating` … before Transferring).
 Creating Repository and Cloning Repository are physically inside this chapter but are
 matrix rows of [inspecting.md](inspecting.md) per that matrix's charter — not repeated here.
-Popup infix arguments and prompt wordings come from lisp via
-`.scratch/magit-parity/issues/04-research-manipulating-inventory.md` (`[lisp]` there);
+Popup infix arguments and prompt wordings come from Magit 4.7.0 lisp (`[lisp]`);
 confirmation-prompt wordings and gating are ruled by [MAP:confirm] — the quoted
 `[lisp]` prompts below remain the authoritative wording examples;
-audit references are `.scratch/magit-parity/issues/01-research-audit-tsmagit-surface.md`;
 `[MAP:*]` tags cite [terminal-mappings.md](terminal-mappings.md).
 
 | Manual ref | Section | Commands · Keys | Behavior / dwim | Status | Notes |

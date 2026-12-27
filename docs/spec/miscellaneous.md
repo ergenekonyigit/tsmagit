@@ -4,9 +4,7 @@ Manual source: magit.texi lines 8921–10052 (`@node Miscellaneous` … before C
 Per-Repository Configuration and Essential Settings belong to the Customizing chapter and
 are matrixed in [customizing.md](customizing.md). The Submodules @section intro is a pure
 cross-reference ("see git-submodule(1)") and is represented by its two subsections.
-Lisp-only details (bundle/sparse-checkout/submodule) come from
-`.scratch/magit-parity/issues/06-research-miscellaneous-inventory.md`;
-audit references are `.scratch/magit-parity/issues/01-research-audit-tsmagit-surface.md`;
+Lisp-only details (bundle/sparse-checkout/submodule) follow Magit 4.7.0 lisp;
 `[MAP:*]` tags cite [terminal-mappings.md](terminal-mappings.md).
 
 | Manual ref | Section | Commands · Keys | Behavior / dwim | Status | Notes |

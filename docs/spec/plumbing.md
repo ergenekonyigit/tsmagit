@@ -7,9 +7,9 @@ in the tail list below. The `!`/`$`/`k` surface documented under
 Interface Concepts › Running Git stays matrixed in [interface-concepts.md](interface-concepts.md)
 (ambiguity A3 ownership resolved — no duplication here). The Calling Git @section intro
 (function-family naming + argument flattening) is internal-only → tail list.
-Ambiguity resolutions: A1/A2/A4 by ticket 10 rulings, A3 ownership as above, A5 dev-aid
+Ambiguity resolutions: A1/A2/A4 by [terminal-mappings.md](terminal-mappings.md) rulings, A3 ownership as above, A5 dev-aid
 ruling (interface-concepts row), A6 adopted into `[MAP:process]`, A7 on the Theming Faces
-row. Audit references are `.scratch/magit-parity/issues/01-research-audit-tsmagit-surface.md`.
+row.
 
 | Manual ref | Section | Commands · Keys | Behavior / dwim | Status | Notes |
 |------------|---------|-----------------|-----------------|--------|-------|

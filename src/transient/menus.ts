@@ -1,6 +1,6 @@
 // Complete transient menu map, 1:1 port of magit's dispatch + submenus
 // (extracted from magit lisp/*.el transient-define-prefix forms).
-// Levels follow .scratch/magit-kickoff/research/transient-levels.md: default
+// Levels follow [MAP:transient] in docs/spec/terminal-mappings.md: default
 // visibility is level <= 4; expert suffixes carry their declared 5–7 levels
 // and level-0 rows stay invisible ([MAP:transient] v1 omissions).
 import { Menu } from './engine';

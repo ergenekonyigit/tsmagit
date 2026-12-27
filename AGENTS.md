@@ -4,7 +4,7 @@
 
 ### Issue tracker
 
-Issues live as local markdown files under `.scratch/`. See `docs/agents/issue-tracker.md`.
+Issues live as local gitignored markdown files under `.scratch/` (not tracked in the repository). See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

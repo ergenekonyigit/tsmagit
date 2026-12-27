@@ -1,9 +1,7 @@
 # Customizing — parity matrix
 
 Manual source: magit.texi lines 10053–10487 (`@node Customizing` … before Plumbing).
-Variable defaults were verified against `_refs/magit/lisp/*.el` defcustom forms by
-`.scratch/magit-parity/issues/07-research-miscellaneous-inventory.md` → see
-`.scratch/magit-parity/issues/07-research-customizing-inventory.md` (file:line cited there).
+Variable defaults were verified against `_refs/magit/lisp/*.el` defcustom forms.
 Status semantics for settings rows: does tsmagit honor/implement the behavior the default
 prescribes. The Essential Settings @section intro is a pure pointer represented by its
 three subsections. `[MAP:*]` tags cite [terminal-mappings.md](terminal-mappings.md).
