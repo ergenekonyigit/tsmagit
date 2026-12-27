@@ -10,6 +10,18 @@ on the thing at point.
 ## Install
 
 ```bash
+npm install -g tsmagit
+```
+
+Or run without installing globally:
+
+```bash
+npx tsmagit
+```
+
+### From source
+
+```bash
 cd tsmagit
 npm install
 npm run build

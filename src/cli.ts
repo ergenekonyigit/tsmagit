@@ -4,7 +4,17 @@
 // launches the interactive TUI itself (dist/ui/tui). This module stays
 // app-independent (no imports from ui/) and also runs standalone as dist/cli.js.
 import { initRepo, cloneRepo } from './commands/misc';
+import * as fs from 'fs';
 import * as path from 'path';
+
+function readVersion(): string {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8'));
+    return pkg.version ?? '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
 
 const HELP = [
   "tsmagit — It's Magit! for the rest of us (terminal port in TypeScript)",
@@ -47,7 +57,7 @@ export async function runCli(argv: string[]): Promise<void> {
     }
     case '--version':
     case '-v':
-      console.log('tsmagit 0.1.0');
+      console.log(`tsmagit ${readVersion()}`);
       return;
     case '--help':
     case '-h':
