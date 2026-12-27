@@ -1,6 +1,6 @@
 {
   "name": "tsmagit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A terminal port of Magit (It's Magit! for the rest of us) written in TypeScript",
   "keywords": [
     "git",
@@ -41,7 +41,7 @@
   "license": "GPL-3.0-or-later",
   "devDependencies": {
     "@types/node": "^22.10.0",
-    "typescript": "^5.5.0",
+    "typescript": "^7.1.2",
     "vitest": "^2.1.8"
   }
 }
