@@ -1,6 +1,6 @@
 {
   "name": "tsmagit",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A terminal port of Magit (It's Magit! for the rest of us) written in TypeScript",
   "keywords": [
     "git",
@@ -21,8 +21,8 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "dev": "tsc -p tsconfig.json --watch",
+    "build": "tsrs -p tsconfig.json",
+    "dev": "tsrs -p tsconfig.json --watch",
     "test": "vitest run",
     "test:watch": "vitest",
     "prepublishOnly": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\" && npm run build"
@@ -41,7 +41,7 @@
   "license": "GPL-3.0-or-later",
   "devDependencies": {
     "@types/node": "^22.10.0",
-    "typescript": "^7.1.2",
+    "tsrs": "^7.1.0",
     "vitest": "^2.1.8"
   }
 }
