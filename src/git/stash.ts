@@ -3,12 +3,13 @@
 // `git stash store`); the apply ladder tries --index, falls back to --3way,
 // and finally asks --3way vs --reject; pop drops only on complete success.
 import * as fs from 'fs';
-import * as path from 'path';
 import { GitContext } from '../commands/context';
+import { createTemporaryIndex, gitMetadataPath } from './repositoryPaths';
 
 /** True while a merge conflict is unresolved (MERGE_HEAD present). */
 export function mergeInProgress(ctx: GitContext): boolean {
-  return fs.existsSync(path.join(ctx.repoRoot, '.git', 'MERGE_HEAD'));
+  const mergeHead = gitMetadataPath(ctx, 'MERGE_HEAD');
+  return mergeHead !== undefined && fs.existsSync(mergeHead);
 }
 
 export function unmergedFiles(ctx: GitContext): string[] {
@@ -19,22 +20,18 @@ export function unmergedFiles(ctx: GitContext): string[] {
   }))];
 }
 
-function tempIndexPath(ctx: GitContext): string {
-  return path.join(ctx.repoRoot, '.git', 'tsmagit-snapshot-index');
-}
-
 /** Tree of the current worktree state via a throwaway index (no mutation). */
 export function worktreeTree(ctx: GitContext): string | undefined {
-  const tmp = tempIndexPath(ctx);
-  try { fs.rmSync(tmp, { force: true }); } catch { /* fresh */ }
+  const temporary = createTemporaryIndex(ctx, 'tsmagit-snapshot-index');
+  if (!temporary) return undefined;
   try {
     // seed from HEAD so deletions are recorded by add -A
-    if (ctx.run(['read-tree', 'HEAD'], undefined, { env: { GIT_INDEX_FILE: tmp } }).code !== 0) return undefined;
-    if (ctx.run(['add', '-A'], undefined, { env: { GIT_INDEX_FILE: tmp } }).code !== 0) return undefined;
-    const wt = ctx.run(['write-tree'], undefined, { env: { GIT_INDEX_FILE: tmp } });
+    if (ctx.run(['read-tree', 'HEAD'], undefined, { env: { GIT_INDEX_FILE: temporary.path } }).code !== 0) return undefined;
+    if (ctx.run(['add', '-A'], undefined, { env: { GIT_INDEX_FILE: temporary.path } }).code !== 0) return undefined;
+    const wt = ctx.run(['write-tree'], undefined, { env: { GIT_INDEX_FILE: temporary.path } });
     return wt.code === 0 ? wt.stdout.trim() : undefined;
   } finally {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    temporary.cleanup();
   }
 }
 
@@ -82,15 +79,15 @@ export function snapshotStash(
  * tracked modifications, optionally including untracked entries ([lisp]
  * magit-stash-worktree builds the W commit on top of the pre-stash index). */
 function worktreeTreeFrom(ctx: GitContext, baseTree: string, includeUntracked: boolean): string | undefined {
-  const tmp = tempIndexPath(ctx);
-  try { fs.rmSync(tmp, { force: true }); } catch { /* fresh */ }
+  const temporary = createTemporaryIndex(ctx, 'tsmagit-snapshot-index');
+  if (!temporary) return undefined;
   try {
-    if (ctx.run(['read-tree', baseTree], undefined, { env: { GIT_INDEX_FILE: tmp } }).code !== 0) return undefined;
-    if (ctx.run(['add', includeUntracked ? '-A' : '-u'], undefined, { env: { GIT_INDEX_FILE: tmp } }).code !== 0) return undefined;
-    const wt = ctx.run(['write-tree'], undefined, { env: { GIT_INDEX_FILE: tmp } });
+    if (ctx.run(['read-tree', baseTree], undefined, { env: { GIT_INDEX_FILE: temporary.path } }).code !== 0) return undefined;
+    if (ctx.run(['add', includeUntracked ? '-A' : '-u'], undefined, { env: { GIT_INDEX_FILE: temporary.path } }).code !== 0) return undefined;
+    const wt = ctx.run(['write-tree'], undefined, { env: { GIT_INDEX_FILE: temporary.path } });
     return wt.code === 0 ? wt.stdout.trim() : undefined;
   } finally {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    temporary.cleanup();
   }
 }
 

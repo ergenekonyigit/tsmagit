@@ -1,8 +1,8 @@
 // Notes machinery (magit-notes.el port): ref resolution, merge-state
 // detection and the git variables surfaced by the notes transient.
 import * as fs from 'fs';
-import * as path from 'path';
 import { GitContext } from '../commands/context';
+import { gitMetadataPath } from './repositoryPaths';
 
 /** The effective notes ref: --ref override > core.notesRef > default [lisp]. */
 export function notesRef(ctx: GitContext, override?: string): string {
@@ -21,10 +21,8 @@ export function prefixNotesRef(ref: string): string {
  * magit-notes-merging-p). Drives the transient group swap.
  */
 export function mergingP(ctx: GitContext): boolean {
-  const gitPath = ctx.run(['rev-parse', '--git-path', 'NOTES_MERGE_WORKTREE']);
-  const dir = gitPath.code === 0
-    ? path.resolve(ctx.repoRoot, gitPath.stdout.trim())
-    : path.join(ctx.repoRoot, '.git', 'NOTES_MERGE_WORKTREE');
+  const dir = gitMetadataPath(ctx, 'NOTES_MERGE_WORKTREE');
+  if (!dir) return false;
   try {
     return fs.readdirSync(dir).some(f => !f.startsWith('.'));
   } catch {

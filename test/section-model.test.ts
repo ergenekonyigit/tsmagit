@@ -123,6 +123,46 @@ describe('section visibility', () => {
     const fileSec = b.root.children[0]!.children[0]!;
     expect(sectionLevel(fileSec)).toBe(2);
   });
+
+  it('preserves collapsed state and point/mark identity across reorder', () => {
+    const b = sampleBuffer();
+    const oldUnstaged = b.root.children[0]!;
+    oldUnstaged.children[0]!.hidden = true;
+    b.refreshRows();
+    b.cursor = rowOf(b, 'modified   foo.ts');
+    b.setMark();
+    b.cursor = rowOf(b, 'modified   bar.ts');
+    b.scroll = rowOf(b, 'modified   foo.ts');
+
+    const root = new Section('root');
+    const unstaged = new Section('unstaged', 'Unstaged changes:');
+    const bar = new Section('file', 'modified   bar.ts', { file: 'bar.ts' });
+    const foo = new Section('file', 'modified   foo.ts', { file: 'foo.ts' });
+    unstaged.addSection(bar);
+    unstaged.addSection(foo);
+    root.addSection(new Section('recent', 'Recent commits:'));
+    root.addSection(unstaged);
+    b.setRoot(root);
+
+    expect(foo.hidden).toBe(true);
+    expect(b.currentRow()?.text).toBe('modified   bar.ts');
+    expect(b.mark !== undefined && b.rows[b.mark]?.text).toBe('modified   foo.ts');
+    expect(b.rows[b.scroll]?.text).toBe('modified   foo.ts');
+  });
+
+  it('clears a mark whose section disappeared and keeps the surviving cursor', () => {
+    const b = sampleBuffer();
+    b.cursor = rowOf(b, 'modified   bar.ts');
+    b.setMark();
+    b.cursor = rowOf(b, 'modified   foo.ts');
+    const root = new Section('root');
+    const unstaged = new Section('unstaged', 'Unstaged changes:');
+    unstaged.addSection(new Section('file', 'modified   foo.ts', { file: 'foo.ts' }));
+    root.addSection(unstaged);
+    b.setRoot(root);
+    expect(b.currentRow()?.text).toBe('modified   foo.ts');
+    expect(b.mark).toBeUndefined();
+  });
 });
 
 describe('selection / region model', () => {

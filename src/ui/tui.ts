@@ -9,7 +9,7 @@ import { Section, Row, enclosingSectionOfType,
   movePreviousSection, moveNextSection, movePreviousSibling, moveNextSibling, moveToParent,
   cycleSectionVisibility, cycleDiffVisibility, cycleGlobalVisibility,
   showLevelAround, showLevelAll, sectionLevel, describeSectionBriefly,
-  lookupSectionKey, defineSectionKeymap } from './section';
+  SectionKeymapRegistry } from './section';
 import { parseKeySequence, keyId } from '../util/keys';
 import { TransientEngine } from '../transient/engine';
 import { buildDispatch, TransientEnv } from '../transient/menus';
@@ -38,7 +38,8 @@ import { ViewStack, bufferName, ViewSpec } from './views';
 import { setShowChildCount } from './bufferModel';
 import { ProcessLog, spawnLogged, scanErrorSummary, shouldLogInvocation,
   buildProcessSections, entryHeading, exitFace, relativeCwd, ProcessEntry } from '../git/processLog';
-import { findRepoRoot, setOnGitRun } from '../git/runner';
+import { findRepoRoot } from '../git/runner';
+import { gitMetadataPath, metadataExists } from '../git/repositoryPaths';
 import { defaultConfirmConfig, ConfirmConfig, ConfirmRequest, confirmAction } from './confirm';
 import { CompletingReadOpts, CompletionState, initCompletion, completionKey, renderCompletion } from './completion';
 import {
@@ -127,6 +128,13 @@ export class TuiApp {
   private pendingCx = false;
   /** Status command prefix (`C-x g`, `C-x p`). */
   private pendingStatusCx = false;
+  /** Section handlers belong to this app session, never to a process-global registry. */
+  private readonly sectionKeymaps = new SectionKeymapRegistry();
+  /** Lets the transient engine distinguish command-owned refreshes from its fallback. */
+  private transientCommandActive = false;
+  private transientCommandRefreshed = false;
+  /** Serializes the short-lived repository-context swaps used by foreign views. */
+  private repositoryContextTail: Promise<void> = Promise.resolve();
 
   constructor(public repoRoot: string, /** Directory the app was launched from; `! p`/`! S` run here. */
               private startCwd: string = process.cwd()) {
@@ -137,7 +145,16 @@ export class TuiApp {
     statusBuffer.repoRoot = repoRoot;
     this.views = new ViewStack(statusBuffer);
     this.transient = new TransientEngine(() => buildDispatch(this.transientEnv()), {
-      execute: (cmd, args) => this.execCommand(cmd, args),
+      execute: async (cmd, args) => {
+        this.transientCommandActive = true;
+        this.transientCommandRefreshed = false;
+        try {
+          await this.execCommand(cmd, args);
+          return { refreshed: this.transientCommandRefreshed };
+        } finally {
+          this.transientCommandActive = false;
+        }
+      },
       readInput: async (prompt, def, history) => this.prompt(prompt, def, history),
       loadState: (menu, pool) => {
         const key = this.transientConfigKey(menu, pool);
@@ -170,10 +187,10 @@ export class TuiApp {
 
   /** Per-type section keymaps (magit-TYPE-section-map analog). */
   private registerSectionKeymaps(): void {
-    defineSectionKeymap('process', {
+    this.sectionKeymaps.define('process', {
       k: () => void this.killProcessAtPoint(),
     });
-    defineSectionKeymap('stashes', {
+    this.sectionKeymaps.define('stashes', {
       RET: ({ row }) => {
         const st = row.value as { index?: number } | undefined;
         if (st && typeof st.index === 'number') {
@@ -183,25 +200,25 @@ export class TuiApp {
     });
     // Select from Log lives in the mode layer (two-step C-c sequences)
     // module overview: RET visits the submodule's status
-    defineSectionKeymap('module', {
+    this.sectionKeymaps.define('module', {
       RET: ({ row }) => {
         const m = row.value as { path?: string } | undefined;
         if (m?.path) void this.visitSubmodule(m.path);
       },
     });
     // Modules overview container: RET lists the populated modules
-    defineSectionKeymap('modules', {
+    this.sectionKeymaps.define('modules', {
       RET: () => void this.execCommand('list-submodules', []),
     });
     // worktree sections (magit-insert-worktrees analog): RET visits status
-    defineSectionKeymap('worktree', {
+    this.sectionKeymaps.define('worktree', {
       RET: ({ row }) => {
         const w = row.value as { path?: string } | undefined;
         if (w?.path) void this.openForeignRepoStatus(this.absolutePath(w.path));
       },
     });
     // repository list bindings
-    defineSectionKeymap('reporef', {
+    this.sectionKeymaps.define('reporef', {
       RET: ({ row }) => void this.repolistVisit(row),
       G: ({ row }) => void this.repolistVisit(row),
       m: ({ row }) => this.repolistMark(row, true),
@@ -210,7 +227,7 @@ export class TuiApp {
       S: () => this.repolistCycleSort(),
     });
     // blame chunk: RET recursively visits REV:FILE
-    defineSectionKeymap('blame-chunk', {
+    this.sectionKeymaps.define('blame-chunk', {
       RET: ({ row }) => {
         const v = row.value as { hash?: string; file?: string; rev?: string } | undefined;
         if (v?.hash && v.file) {
@@ -221,7 +238,7 @@ export class TuiApp {
       },
     });
     // reflog entries visit their revision
-    defineSectionKeymap('reflog-entry', {
+    this.sectionKeymaps.define('reflog-entry', {
       RET: ({ row }) => {
         const v = row.value as { hash?: string } | undefined;
         if (v?.hash) return this.showRevision(v.hash);
@@ -263,6 +280,10 @@ export class TuiApp {
   /** Run a command against the repository owning the current view. */
   private async withRepositoryContext<T>(root: string, fn: () => Promise<T>): Promise<T> {
     if (this.ctx.repoRoot === root) return fn();
+    const previous = this.repositoryContextTail;
+    let release!: () => void;
+    this.repositoryContextTail = new Promise<void>(resolve => { release = resolve; });
+    await previous;
     const previousCtx = this.ctx;
     const previousRepo = this.repo;
     const nextCtx = new GitContext(root);
@@ -272,11 +293,13 @@ export class TuiApp {
     try {
       this.repo = await internalMagitStatus(root, {
         untrackedFiles: this.statusOpts.untrackedFiles, executable: nextCtx.executable,
+        observer: nextCtx.invocationObserver,
       });
       return await fn();
     } finally {
       this.ctx = previousCtx;
       this.repo = previousRepo;
+      release();
     }
   }
 
@@ -317,7 +340,11 @@ export class TuiApp {
   }
 
   private wireInvocationLogging(): void {
-    const record = (program: 'git' | 'shell', args: string[], code: number, stdout: string, stderr: string) => {
+    const record = (invocation: {
+      program: 'git' | 'shell'; args: string[]; code: number; stdout: string; stderr: string;
+      repoRoot: string; cwd: string; signal?: string;
+    }) => {
+      const { program, args, code, stdout, stderr, repoRoot, cwd, signal } = invocation;
       const sideEffect = shouldLogInvocation(program, args);
       // magit-git-debug: failed value runs insert their stderr into the log
       if (!sideEffect && !(this.gitDebug && code !== 0)) return;
@@ -325,17 +352,18 @@ export class TuiApp {
         const summary = scanErrorSummary(stderr.split('\n')) ?? stderr.trim().split('\n')[0] ?? `exit code ${code}`;
         this.statusMessage = `Git debug: ${summary}`;
       }
-      const entry = this.processLog.begin(program, args, undefined);
+      const entry = this.processLog.begin(program, args, relativeCwd(repoRoot, cwd));
+      entry.repoRoot = repoRoot;
+      entry.signal = signal;
       entry.output = sideEffect
         ? [...stdout.split('\n'), ...stderr.split('\n')]
         : stderr ? stderr.split('\n') : [];
       if (!sideEffect) entry.stderrOnly = true;
       if (entry.output[entry.output.length - 1] === '') entry.output.pop();
-      this.processLog.finish(entry, code);
+      this.processLog.finish(entry, code, signal);
       if (this.buffer.mode.name === 'process') { this.rebuildView(this.buffer); this.drawCurrent(); }
     };
-    this.ctx.invocationObserver = (rec) => record('git', rec.args, rec.code, rec.stdout, rec.stderr);
-    setOnGitRun(rec => record('git', rec.args, rec.code, rec.stdout, rec.stderr));
+    this.ctx.invocationObserver = record;
   }
 
   transientEnv(): TransientEnv {
@@ -414,20 +442,23 @@ export class TuiApp {
   }
 
   async refresh(): Promise<void> {
+    if (this.transientCommandActive) this.transientCommandRefreshed = true;
     const started = Date.now();
     try {
       if (this.ctx.repoRoot !== this.repoRoot) {
         const repo = await internalMagitStatus(this.ctx.repoRoot, {
           untrackedFiles: this.statusOpts.untrackedFiles, executable: this.ctx.executable,
+          observer: this.ctx.invocationObserver,
         });
         this.foreignRepoCache.set(this.ctx.repoRoot, repo);
         const b = this.views.all.find(view => view.mode.name === 'status' && view.repoRoot === this.ctx.repoRoot);
-        if (b) await this.rebuildForeignStatus(b);
+        if (b) await this.rebuildForeignStatus(b, repo);
         if (this.verboseRefresh) this.statusMessage = `Refreshed ${this.ctx.repoRoot} in ${Date.now() - started}ms`;
         return;
       }
       this.repo = await internalMagitStatus(this.repoRoot, {
         untrackedFiles: this.statusOpts.untrackedFiles, executable: this.ctx.executable,
+        observer: this.ctx.invocationObserver,
       });
       this.rebuildStatusBuffer();
       if (this.verboseRefresh) this.statusMessage = `Refreshed ${this.repoRoot} in ${Date.now() - started}ms`;
@@ -451,7 +482,7 @@ export class TuiApp {
   /** `g` refreshes the current buffer; the status hub always follows. */
   async refreshCurrentAndStatus(): Promise<void> {
     await this.refresh();
-    await this.rebuildView(this.buffer);
+    if (this.buffer.mode.name !== 'status') await this.rebuildView(this.buffer);
   }
 
   /** `G` refresh-all: every open project view is rebuilt from git. */
@@ -516,13 +547,16 @@ export class TuiApp {
   }
 
   /** Rebuild a non-hub status view (module / post-clone repositories). */
-  private async rebuildForeignStatus(b: MagitBuffer): Promise<void> {
-    let repo = this.foreignRepoCache.get(b.repoRoot);
+  private async rebuildForeignStatus(b: MagitBuffer, supplied?: MagitRepository): Promise<void> {
+    let repo = supplied ?? this.foreignRepoCache.get(b.repoRoot);
     try {
-      repo = await internalMagitStatus(b.repoRoot, {
-        untrackedFiles: this.statusOpts.untrackedFiles, executable: this.ctx.executable,
-      });
-      this.foreignRepoCache.set(b.repoRoot, repo);
+      if (!repo) {
+        repo = await internalMagitStatus(b.repoRoot, {
+          untrackedFiles: this.statusOpts.untrackedFiles, executable: this.ctx.executable,
+          observer: this.ctx.invocationObserver,
+        });
+        this.foreignRepoCache.set(b.repoRoot, repo);
+      }
     } catch (e) {
       this.statusMessage = `refresh error: ${(e as Error).message}`;
       return;
@@ -727,7 +761,7 @@ export class TuiApp {
 
   // ---------- key handling ----------
   private busy = false;
-  private queuedKey: string | undefined;
+  private queuedKeys: string[] = [];
   async handleKey(id: string): Promise<void> {
     const commandRoot = this.commandRootForTransient();
     if (this.ctx.repoRoot !== commandRoot) {
@@ -755,14 +789,14 @@ export class TuiApp {
     if (this.transient.active) {
       // Commands inside a transient may open a prompt overlay and await further keys;
       // the main loop must keep running to route them. Queue (don't drop) while busy.
-      if (this.busy) { this.queuedKey = id; return; }
+      if (this.busy) { this.queuedKeys.push(id); return; }
       this.busy = true;
       void this.transient.handleKey(id)
+        .catch(error => { this.statusMessage = `error: ${(error as Error).message}`; })
         .finally(() => {
           this.busy = false;
           this.drawCurrent();
-          const q = this.queuedKey;
-          this.queuedKey = undefined;
+          const q = this.queuedKeys.shift();
           if (q) void this.handleKey(q);
         });
       return;
@@ -771,8 +805,8 @@ export class TuiApp {
     const buf = this.buffer;
     // per-type section keymaps (magit-TYPE-section-map analog)
     const row = buf.currentRow();
-    const typeHandler = row ? lookupSectionKey(row.section.type, id) : undefined;
-    if (typeHandler) { typeHandler({ section: row!.section, row: row! }); this.drawCurrent(); return; }
+    const typeHandler = row ? this.sectionKeymaps.lookup(row.section.type, id) : undefined;
+    if (typeHandler) { await typeHandler({ section: row!.section, row: row! }); this.drawCurrent(); return; }
 
     // mode-local keymaps (magit-TYPE-mode-map analogs); synchronous so
     // plain buffer keys keep their old dispatch timing
@@ -1414,7 +1448,7 @@ export class TuiApp {
   // ---------- command plumbing ----------
   private async refreshAfterEffect(invoking: MagitBuffer): Promise<void> {
     await this.refresh();
-    if (invoking !== this.views.status && this.views.all.includes(invoking)) {
+    if (invoking !== this.views.status && invoking.mode.name !== 'status' && this.views.all.includes(invoking)) {
       await this.rebuildView(invoking);
     }
   }
@@ -1422,7 +1456,13 @@ export class TuiApp {
   async run(fn: () => unknown, successMsg?: string): Promise<boolean> {
     const invoking = this.buffer;
     try {
-      await fn();
+      const result = await fn();
+      const code = typeof result === 'number'
+        ? result
+        : result && typeof result === 'object' && 'code' in result
+          ? Number((result as { code: unknown }).code)
+          : 0;
+      if (code !== 0) throw new Error(`operation failed (exit ${code})`);
       await this.refreshAfterEffect(invoking);
       if (successMsg) this.statusMessage = successMsg;
       this.draw();
@@ -1451,6 +1491,8 @@ export class TuiApp {
         this.drawCurrent();
       },
     }, cwd);
+    this.streamingChild.delete(entry.id);
+    this.killedChildren.delete(entry.id);
     await this.refreshAfterEffect(invoking);
     const code = entry.exitCode ?? 0;
     if (code === 0) {
@@ -2715,8 +2757,8 @@ export class TuiApp {
       }
       case 'rebase-edit-todo': {
         // [MAP:editor]: edit .git/rebase-merge/git-rebase-todo directly
-        const todo = require('path').join(ctx.repoRoot, '.git', 'rebase-merge', 'git-rebase-todo');
-        if (require('fs').existsSync(todo)) {
+        const todo = gitMetadataPath(ctx, 'rebase-merge/git-rebase-todo');
+        if (todo && require('fs').existsSync(todo)) {
           const ok = await this.editFileWithGit(todo);
           if (ok) await this.suspendAndRun(() => seqCmds.rebaseContinue(ctx));
           return;
@@ -3357,7 +3399,7 @@ export class TuiApp {
       await this.suspendAndRun(() => seqCmds.rebaseContinue(this.ctx));
       return false;
     }
-    const mergeMsg = require('fs').existsSync(require('path').join(this.ctx.repoRoot, '.git', 'MERGE_MSG'));
+    const mergeMsg = metadataExists(this.ctx, 'MERGE_MSG');
     if (mergeMsg) {
       if (unmergedFiles(this.ctx).length > 0) {
         this.statusMessage = 'Unresolved conflicts';
@@ -3386,7 +3428,11 @@ export class TuiApp {
       this.draw();
       return false;
     }
-    stageAllOp(this.ctx);
+    if (stageAllOp(this.ctx) !== 0) {
+      this.statusMessage = 'Could not stage all uncommitted changes';
+      this.draw();
+      return false;
+    }
     await this.refresh();
     return true;
   }
@@ -3691,21 +3737,29 @@ export class TuiApp {
     const targets = this.targetSections(['hunk', 'file']);
     if (targets.length > 1 || (targets.length === 1 && this.buffer.hasRegion())) {
       let n = 0;
+      let failure: number | undefined;
       for (const t of targets) {
-        if (t.type === 'hunk') {
+          if (t.type === 'hunk') {
           const v = t.value as { hunk?: { diff: string } };
           if (!v?.hunk) continue;
           const patch = patchForHunk(v.hunk as never);
-          if (unstage) await unstageHunk(this.ctx, patch); else await stageHunk(this.ctx, patch);
+          const code = unstage ? unstageHunk(this.ctx, patch) : stageHunk(this.ctx, patch);
+          if (code !== 0) { failure = code; break; }
           n++;
         } else if (t.type === 'file') {
           const v = t.value as { change?: { file: string }; kind?: string };
           if (!v?.change) continue;
           if (unstage && v.kind !== 'staged') continue;
           if (!unstage && v.kind === 'staged') continue;
-          if (unstage) await unstageFile(this.ctx, v.change.file); else await stageFile(this.ctx, v.change.file);
+          const code = unstage ? unstageFile(this.ctx, v.change.file) : stageFile(this.ctx, v.change.file);
+          if (code !== 0) { failure = code; break; }
           n++;
         }
+      }
+      if (failure !== undefined) {
+        this.statusMessage = `error: ${unstage ? 'unstage' : 'stage'} failed (exit ${failure})`;
+        this.draw();
+        return;
       }
       if (n > 0) {
         await this.refreshCurrentAndStatus();
@@ -3930,7 +3984,14 @@ export class TuiApp {
         });
         if (!ok) return;
         this.wipTrigger('discard-file');
-        for (const f of files) discardFile(this.ctx, f);
+        for (const f of files) {
+          const code = discardFile(this.ctx, f);
+          if (code !== 0) {
+            this.statusMessage = `error: discard ${f} failed (exit ${code})`;
+            this.draw();
+            return;
+          }
+        }
         await this.refreshCurrentAndStatus();
         this.draw();
         return;
@@ -3952,7 +4013,8 @@ export class TuiApp {
         for (const t of hunks) {
           const v = t.value as { hunk?: { diff: string } };
           if (!v?.hunk) continue;
-          discardHunk(this.ctx, patchForHunk(v.hunk as never));
+          const code = discardHunk(this.ctx, patchForHunk(v.hunk as never));
+          if (code !== 0) throw new Error(`discard hunk failed (exit ${code})`);
         }
       }, 'Discarded');
       return;
@@ -4264,7 +4326,8 @@ export class TuiApp {
 
   /** Internal read-only blob pager ([MAP:visit]); locked REV:FILE view. */
   openBlob(rev: string, file: string, line?: number): void {
-    const existing = this.views.all.find(b => b.meta.kind === 'blob' && b.meta.rev === rev && b.meta.file === file);
+    const root = this.currentCommandRoot();
+    const existing = this.views.all.find(b => b.meta.kind === 'blob' && b.repoRoot === root && b.meta.rev === rev && b.meta.file === file);
     if (existing) {
       this.views.raise(existing);
       if (line !== undefined) this.blobGotoLine(existing, line);
@@ -4273,8 +4336,8 @@ export class TuiApp {
     }
     const shortRev = rev.length > 10 ? rev.slice(0, 7) : rev;
     const spec: ViewSpec = { mode: 'blob', value: `${shortRev}:${file}`, locked: true };
-    const b = new MagitBuffer({ name: 'blob', title: `Blob ${shortRev}:${file}` }, bufferName(spec, this.repoRoot, new Set()));
-    b.repoRoot = this.repoRoot;
+    const b = new MagitBuffer({ name: 'blob', title: `Blob ${shortRev}:${file}` }, bufferName(spec, root, new Set()));
+    b.repoRoot = root;
     b.meta.kind = 'blob';
     b.meta.locked = true;
     b.meta.rev = rev;
@@ -4333,11 +4396,12 @@ export class TuiApp {
     kind: BlameKind = 'addition',
     extraArgs: string[] = [],
   ): Promise<void> {
+    const root = this.currentCommandRoot();
     const r = this.ctx.run(this.blameGitArgs(rev, file, kind, extraArgs));
     if (r.code !== 0) { this.statusMessage = 'Blame failed'; this.draw(); return; }
     const spec: ViewSpec = { mode: 'blame', value: `${rev.slice(0, 7)}:${file}`, locked: true };
-    const b = new MagitBuffer({ name: 'blame', title: `Blame ${file}` }, bufferName(spec, this.repoRoot, new Set()));
-    b.repoRoot = this.repoRoot;
+    const b = new MagitBuffer({ name: 'blame', title: `Blame ${file}` }, bufferName(spec, root, new Set()));
+    b.repoRoot = root;
     b.meta.kind = 'blame';
     b.meta.rev = rev;
     b.meta.file = file;
@@ -4428,7 +4492,8 @@ export class TuiApp {
 
   /** Open a persistent diff view parsed into file/hunk sections. */
   showDiff(kind: DiffType, args: string[], opts: { title?: string; revs?: string[]; range?: string; fileFilter?: string[]; extraArgs?: string[] } = {}): void {
-    const existing = this.findUnlockedByKind('diff');
+    const root = this.currentCommandRoot();
+    const existing = this.findUnlockedByKind('diff', root);
     const extraArgs = [...opts.extraArgs ?? [], ...this.refreshDefaults.diff.filter(a => !(opts.extraArgs ?? []).includes(a))];
     if (existing) {
       existing.meta.kind = 'diff';
@@ -4445,8 +4510,8 @@ export class TuiApp {
       return;
     }
     const spec: ViewSpec = { mode: 'diff', value: opts.title ?? kind };
-    const b = new MagitBuffer({ name: 'diff', title: opts.title ?? 'Diff' }, bufferName(spec, this.repoRoot, new Set()));
-    b.repoRoot = this.repoRoot;
+    const b = new MagitBuffer({ name: 'diff', title: opts.title ?? 'Diff' }, bufferName(spec, root, new Set()));
+    b.repoRoot = root;
     b.meta.kind = 'diff';
     b.meta.diffType = kind;
     b.meta.args = args;
@@ -4459,16 +4524,17 @@ export class TuiApp {
     this.openViewBuffer(b);
   }
 
-  private findUnlockedByKind(kind: string): MagitBuffer | undefined {
-    return this.views.all.find(b => b.meta.kind === kind && !b.meta.locked);
+  private findUnlockedByKind(kind: string, repoRoot = this.currentCommandRoot()): MagitBuffer | undefined {
+    return this.views.all.find(b => b.meta.kind === kind && b.repoRoot === repoRoot && !b.meta.locked);
   }
 
   /** Parsed diff view over raw git args — no session default injection
    * (used by merge preview, where diff arguments are rejected). */
   private showRawDiff(title: string, revArgs: string[]): void {
+    const root = this.currentCommandRoot();
     const spec: ViewSpec = { mode: 'diff', value: title };
-    const b = new MagitBuffer({ name: 'diff', title }, bufferName(spec, this.repoRoot, new Set()));
-    b.repoRoot = this.repoRoot;
+    const b = new MagitBuffer({ name: 'diff', title }, bufferName(spec, root, new Set()));
+    b.repoRoot = root;
     b.meta.kind = 'diff';
     b.meta.diffType = 'range';
     b.meta.args = revArgs;
@@ -4670,17 +4736,20 @@ export class TuiApp {
   // ---------- log buffers ----------
 
   showLog(revArgs: string[], extraArgs: string[] = []): void {
+    const root = this.currentCommandRoot();
     const merged = [...new Set([...extraArgs, ...this.refreshDefaults.log.filter(a => !extraArgs.includes(a))])];
     const spec: ViewSpec = { mode: 'log', value: revArgs.join(' ') || 'HEAD' };
-    const b = new MagitBuffer({ name: 'log', title: 'Log' }, bufferName(spec, this.repoRoot, new Set()));
-    b.repoRoot = this.repoRoot;
+    const existing = this.views.findUnlocked('log', root);
+    const b = existing ?? new MagitBuffer({ name: 'log', title: 'Log' }, bufferName(spec, root, new Set()));
+    b.repoRoot = root;
     b.meta.kind = 'log';
     b.meta.args = revArgs;
     b.meta.extraArgs = merged;
     b.meta.limit = Number(/-n(\d+)/.exec(merged.join(' '))?.[1] ?? 256);
     b.meta.margin = defaultMargin(this.ctx.config('tsmagit.log-margin') === 't');
     this.fillLogBuffer(b, revArgs, merged, b.meta.limit as number);
-    this.openViewBuffer(b);
+    if (existing) this.views.raise(existing);
+    else this.openViewBuffer(b);
   }
 
   private async showMergedLog(): Promise<void> {
@@ -4770,12 +4839,13 @@ export class TuiApp {
 
   /** Revision view: locked per-hash buffer with related-refs header. */
   showRevision(hash: string): void {
+    const root = this.currentCommandRoot();
     const full = this.ctx.revParse(hash) ?? hash;
-    const existingLocked = this.views.all.find(b => b.meta.kind === 'revision' && b.meta.lockedValue === full);
+    const existingLocked = this.views.all.find(b => b.meta.kind === 'revision' && b.repoRoot === root && b.meta.lockedValue === full);
     if (existingLocked) { this.views.raise(existingLocked); this.draw(); return; }
     const spec: ViewSpec = { mode: 'revision', value: full.slice(0, 7), locked: true };
-    const b = new MagitBuffer({ name: 'revision', title: `Revision ${full.slice(0, 7)}` }, bufferName(spec, this.repoRoot, new Set()));
-    b.repoRoot = this.repoRoot;
+    const b = new MagitBuffer({ name: 'revision', title: `Revision ${full.slice(0, 7)}` }, bufferName(spec, root, new Set()));
+    b.repoRoot = root;
     b.meta.kind = 'revision';
     b.meta.locked = true;
     b.meta.lockedValue = full;

@@ -5,8 +5,8 @@
 // reset-hard/unstage-all family), AFTER apply/stage-family ops, explicitly
 // via `z r`; save-based triggers dropped (no resident editor).
 import * as fs from 'fs';
-import * as path from 'path';
 import { GitContext } from '../commands/context';
+import { createTemporaryMetadataFile, gitMetadataPath } from './repositoryPaths';
 
 /** Enumerated trigger sites wired in the TUI (issue 16 addendum #4):
  * pre-destructive = discard/reverse/reset-hard/unstage-all family,
@@ -132,13 +132,6 @@ function updateWipref(
   updateRef(ctx, wipref, message!, c.stdout.trim());
 }
 
-function tempIndexPath(ctx: GitContext): string {
-  const r = ctx.run(['rev-parse', '--git-path', 'tsmagit-wip-index']);
-  return r.code === 0
-    ? path.resolve(ctx.repoRoot, r.stdout.trim())
-    : path.join(ctx.repoRoot, '.git', 'tsmagit-wip-index');
-}
-
 /** Index tree (plain write-tree). */
 function indexTree(ctx: GitContext): string | undefined {
   const r = ctx.run(['write-tree']);
@@ -150,10 +143,10 @@ function indexTree(ctx: GitContext): string | undefined {
  * deletions register (`add -u .`) — never untracked ([MAP:wip]).
  */
 function worktreeTree(ctx: GitContext, parent: string, files: string[]): string | undefined {
-  const tmp = tempIndexPath(ctx);
-  try { fs.rmSync(tmp, { force: true }); } catch { /* fresh */ }
+  const temporary = createTemporaryMetadataFile(ctx, 'tsmagit-wip-index');
+  if (!temporary) return undefined;
   try {
-    const env = { GIT_INDEX_FILE: tmp };
+    const env = { GIT_INDEX_FILE: temporary.path };
     if (ctx.run(['read-tree', parent], undefined, { env }).code !== 0) return undefined;
     if (files.length > 0) {
       // Restrict explicit paths to files present in PARENT.  `--add` would
@@ -168,7 +161,7 @@ function worktreeTree(ctx: GitContext, parent: string, files: string[]): string 
     const wt = ctx.run(['write-tree'], undefined, { env });
     return wt.code === 0 ? wt.stdout.trim() : undefined;
   } finally {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    temporary.cleanup();
   }
 }
 

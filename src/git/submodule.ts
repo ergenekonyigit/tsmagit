@@ -5,6 +5,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { GitContext } from '../commands/context';
+import { gitMetadataPath } from './repositoryPaths';
 
 export interface ModuleInfo {
   name: string;
@@ -107,10 +108,8 @@ export function removeSafetySplit(ctx: GitContext, modules: string[]): RemoveSaf
 export function moduleGitdir(ctx: GitContext, modulePath: string, moduleName?: string): string | undefined {
   const name = moduleName ?? parseGitmodules(ctx).find(m => m.path === modulePath)?.name
     ?? modulePath.split('/').filter(Boolean).pop()!;
-  const modulesPath = ctx.run(['rev-parse', '--git-path', 'modules']);
-  const modulesRoot = modulesPath.code === 0
-    ? path.resolve(ctx.repoRoot, modulesPath.stdout.trim())
-    : path.join(ctx.repoRoot, '.git', 'modules');
+  const modulesRoot = gitMetadataPath(ctx, 'modules');
+  if (!modulesRoot) return undefined;
   const nested = path.join(modulesRoot, ...modulePath.split('/'));
   const byName = path.join(modulesRoot, ...name.split('/'));
   const moduleGit = path.join(ctx.repoRoot, modulePath, '.git');

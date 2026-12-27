@@ -103,6 +103,13 @@ describe('TuiApp headless', () => {
     }
   });
 
+  it('does not report success or run post-effect refresh for a non-zero result', async () => {
+    const refreshed = await app.run(() => ({ code: 2, stdout: '', stderr: 'invalid patch' }), 'Should not succeed');
+    expect(refreshed).toBe(false);
+    expect(app.statusMessage).toContain('operation failed (exit 2)');
+    expect(app.statusMessage).not.toContain('Should not succeed');
+  });
+
   it('commit via $EDITOR handoff creates a commit', async () => {
     // stage everything first
     await app.run(() => undefined);

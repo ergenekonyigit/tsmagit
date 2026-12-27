@@ -12,18 +12,30 @@ export interface SectionLine {
 
 /** Handler invoked for a key pressed while point is inside a section of the
  * mapped type. Port of magit's per-type `magit-TYPE-section-map` keymaps. */
-export type SectionKeyHandler = (ctx: { section: Section; row: Row }) => void;
+export type SectionKeyHandler = (ctx: { section: Section; row: Row }) => void | Promise<void>;
 
 /** Registry: section type -> key -> handler (magit-<type>-section-map). */
-const SECTION_KEYMAPS = new Map<string, Record<string, SectionKeyHandler>>();
+export class SectionKeymapRegistry {
+  private maps = new Map<string, Record<string, SectionKeyHandler>>();
+
+  define(type: string, keys: Record<string, SectionKeyHandler>): void {
+    this.maps.set(type, { ...(this.maps.get(type) ?? {}), ...keys });
+  }
+
+  lookup(type: string | undefined, key: string): SectionKeyHandler | undefined {
+    return type ? this.maps.get(type)?.[key] : undefined;
+  }
+}
+
+const SECTION_KEYMAPS = new SectionKeymapRegistry();
 
 export function defineSectionKeymap(type: string, keys: Record<string, SectionKeyHandler>): void {
-  SECTION_KEYMAPS.set(type, { ...(SECTION_KEYMAPS.get(type) ?? {}), ...keys });
+  SECTION_KEYMAPS.define(type, keys);
 }
 
 export function lookupSectionKey(type: string | undefined, key: string): SectionKeyHandler | undefined {
   if (!type) return undefined;
-  return SECTION_KEYMAPS.get(type)?.[key];
+  return SECTION_KEYMAPS.lookup(type, key);
 }
 
 export class Section {
@@ -35,6 +47,8 @@ export class Section {
   hookName?: string;
   /** Semantic face for the section heading (defaults to `header`). */
   headerStyle?: string;
+  /** Stable semantic identity used when the section tree is rebuilt. */
+  identity?: string;
 
   constructor(
     public type: string,

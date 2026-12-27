@@ -3,6 +3,8 @@
 // section body. Exit code replaces the literal `run` marker, right-aligned
 // 3 chars, green when 0 / red otherwise.
 import { spawn } from 'child_process';
+import { constants as osConstants } from 'os';
+import { StringDecoder } from 'string_decoder';
 import { Section } from '../ui/section';
 import { GIT_GLOBAL_ARGUMENTS, GitContext } from '../commands/context';
 
@@ -15,8 +17,14 @@ export interface ProcessEntry {
   cwdRel?: string;
   state: 'running' | 'done';
   exitCode?: number;
+  signal?: string;
   killed?: boolean;
   output: string[];
+  /** Text after the last newline while the process is still streaming. */
+  pendingOutput?: string;
+  /** Decodes byte chunks without replacing a UTF-8 code point split at a boundary. */
+  decoder?: StringDecoder;
+  repoRoot?: string;
   stderrOnly?: boolean;
 }
 
@@ -54,18 +62,27 @@ export class ProcessLog {
     return entry;
   }
 
-  append(entry: ProcessEntry, chunk: string): void {
-    if (!chunk) return;
-    const parts = (entry.output.join('') + chunk).split('\n');
-    const tail = parts.pop() ?? '';
-    entry.output = [...parts, tail].filter((l, i, arr) => l !== '' || i < arr.length - 1);
+  append(entry: ProcessEntry, chunk: Buffer | string): void {
+    const text = typeof chunk === 'string'
+      ? chunk
+      : (entry.decoder ??= new StringDecoder('utf8')).write(chunk);
+    if (!text) return;
+    const parts = `${entry.pendingOutput ?? ''}${text}`.split('\n');
+    entry.pendingOutput = parts.pop() ?? '';
+    entry.output.push(...parts);
   }
 
-  finish(entry: ProcessEntry, exitCode: number): void {
+  finish(entry: ProcessEntry, exitCode: number, signal?: string): void {
+    if (entry.state === 'done') return;
+    const decodedTail = entry.decoder?.end() ?? '';
+    if (decodedTail) this.append(entry, decodedTail);
+    if (entry.pendingOutput) {
+      entry.output.push(entry.pendingOutput);
+      entry.pendingOutput = '';
+    }
     entry.state = 'done';
     entry.exitCode = exitCode;
-    // drop trailing empty line artifact from split
-    if (entry.output[entry.output.length - 1] === '') entry.output.pop();
+    entry.signal = signal;
   }
 
   /** Overflow trims the oldest half, never removing running processes. */
@@ -127,10 +144,6 @@ export function shouldLogInvocation(program: 'git' | 'shell', args: string[]): b
   return !VALUE_COMMANDS.has(sub);
 }
 
-const SIGNAL_NUMBERS: Record<string, number> = {
-  SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGTERM: 15, SIGKILL: 9,
-};
-
 export interface SpawnHooks {
   onAppend?: (entry: ProcessEntry) => void;
   onStart?: (entry: ProcessEntry) => void;
@@ -150,6 +163,7 @@ export function spawnLogged(
 ): Promise<ProcessEntry> {
   const rel = relativeCwd(ctx.repoRoot, cwd);
   const entry = log.begin(program, program === 'shell' ? [args.join(' ')] : args, rel);
+  entry.repoRoot = ctx.repoRoot;
   hooks.onStart?.(entry);
   return new Promise(resolve => {
     const argv = program === 'shell'
@@ -164,20 +178,24 @@ export function spawnLogged(
     });
     hooks.onSpawn?.(entry, child);
     const feed = (chunk: Buffer | string) => {
-      log.append(entry, chunk.toString());
+      log.append(entry, chunk);
       hooks.onAppend?.(entry);
     };
     child.stdout!.on('data', feed);
     child.stderr!.on('data', feed);
-    const done = (code: number) => {
-      log.finish(entry, code);
+    let completed = false;
+    const done = (code: number, signal?: string) => {
+      if (completed) return;
+      completed = true;
+      log.finish(entry, code, signal);
+      entry.killed = signal !== undefined;
       resolve(entry);
     };
     child.on('close', (code, signal) => {
       // Signal deaths report shell-style 128+N (SIGINT 130, SIGKILL 137, TERM 143)
-      const sigNum = signal ? SIGNAL_NUMBERS[signal] : undefined;
-      const exit = code ?? (sigNum !== undefined ? 128 + sigNum : 0);
-      done(exit);
+      const sigNum = signal ? osConstants.signals[signal as keyof typeof osConstants.signals] : undefined;
+      const exit = code ?? (sigNum !== undefined ? 128 + sigNum : 1);
+      done(exit, signal ?? undefined);
     });
     child.on('error', () => done(127));
   });

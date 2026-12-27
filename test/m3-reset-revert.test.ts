@@ -8,6 +8,8 @@ import * as path from 'path';
 import * as os from 'os';
 import { TuiApp } from '../src/ui/tui';
 import { activeSequencer, sequencerSkip } from '../src/commands/sequence';
+import { mergeInProgress } from '../src/git/stash';
+import { computeRebaseRelations } from '../src/git/rebaseInfo';
 
 function makeRepo(name: string, commits = 3): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `tsmagit-m3r-${name}-`));
@@ -83,6 +85,55 @@ describe('Resetting (BUGFIX: x semantics)', () => {
     expect(g(root, 'write-tree').trim()).toBe(idxTree);
     expect(fs.readFileSync(path.join(root, 'f1.txt'), 'utf8')).toBe('c1\n');
     expect(fs.existsSync(path.join(root, 'f2.txt'))).toBe(false);
+  });
+
+  it('X w also resolves the temporary index inside a linked worktree gitdir', async () => {
+    const root = makeRepo('resetwt-linked', 2);
+    const linked = path.join(os.tmpdir(), `tsmagit-m3r-linked-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    execFileSync('git', ['-C', root, 'worktree', 'add', '-q', '-b', 'linked-reset', linked], { encoding: 'utf8' });
+    try {
+      fs.appendFileSync(path.join(linked, 'f1.txt'), 'dirty\n');
+      const app = new TuiApp(linked);
+      await app.refresh();
+      const head = execFileSync('git', ['-C', linked, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+      const index = execFileSync('git', ['-C', linked, 'write-tree'], { encoding: 'utf8' }).trim();
+      (app as unknown as { pickRef: (p: string) => Promise<string | undefined> })
+        .pickRef = async () => 'HEAD~1';
+      await app.execCommand('reset-worktree', []);
+      expect(execFileSync('git', ['-C', linked, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()).toBe(head);
+      expect(execFileSync('git', ['-C', linked, 'write-tree'], { encoding: 'utf8' }).trim()).toBe(index);
+      expect(fs.readFileSync(path.join(linked, 'f1.txt'), 'utf8')).toBe('c1\n');
+      expect(fs.existsSync(path.join(linked, 'f2.txt'))).toBe(false);
+    } finally {
+      try { execFileSync('git', ['-C', root, 'worktree', 'remove', '--force', linked], { encoding: 'utf8' }); } catch { /* best effort */ }
+    }
+  });
+
+  it('reads merge, sequencer and rebase markers from the linked worktree gitdir', () => {
+    const root = makeRepo('metadata-linked', 2);
+    const linked = path.join(os.tmpdir(), `tsmagit-m3r-metadata-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    execFileSync('git', ['-C', root, 'worktree', 'add', '-q', '-b', 'linked-metadata', linked], { encoding: 'utf8' });
+    try {
+      const ctx = new TuiApp(linked).ctx;
+      const mergeHead = execFileSync('git', ['-C', linked, 'rev-parse', '--git-path', 'MERGE_HEAD'], { encoding: 'utf8' }).trim();
+      fs.writeFileSync(path.resolve(linked, mergeHead), 'marker\n');
+      expect(mergeInProgress(ctx)).toBe(true);
+      fs.rmSync(path.resolve(linked, mergeHead), { force: true });
+
+      const revertHead = execFileSync('git', ['-C', linked, 'rev-parse', '--git-path', 'REVERT_HEAD'], { encoding: 'utf8' }).trim();
+      fs.writeFileSync(path.resolve(linked, revertHead), 'marker\n');
+      expect(activeSequencer(ctx)).toBe('revert');
+      fs.rmSync(path.resolve(linked, revertHead), { force: true });
+
+      const rebaseDir = execFileSync('git', ['-C', linked, 'rev-parse', '--git-path', 'rebase-merge'], { encoding: 'utf8' }).trim();
+      fs.mkdirSync(path.resolve(linked, rebaseDir), { recursive: true });
+      fs.writeFileSync(path.join(path.resolve(linked, rebaseDir), 'onto'), `${execFileSync('git', ['-C', linked, 'rev-parse', 'HEAD~1'], { encoding: 'utf8' }).trim()}\n`);
+      fs.writeFileSync(path.join(path.resolve(linked, rebaseDir), 'stopped-sha'), `${execFileSync('git', ['-C', linked, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()}\n`);
+      expect(computeRebaseRelations(ctx, { interactive: true })).toBeDefined();
+      fs.rmSync(path.resolve(linked, rebaseDir), { recursive: true, force: true });
+    } finally {
+      try { execFileSync('git', ['-C', root, 'worktree', 'remove', '--force', linked], { encoding: 'utf8' }); } catch { /* best effort */ }
+    }
   });
 });
 

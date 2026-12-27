@@ -39,7 +39,7 @@ export interface Menu {
 
 export interface TransientHooks {
   /** Execute a command id with args and optional piped input */
-  execute: (command: string, args: string[], input?: string) => void | Promise<void>;
+  execute: (command: string, args: string[], input?: string) => void | Promise<void | { refreshed?: boolean }>;
   /** Read a line of input from the user */
   readInput: (prompt: string, defaultValue?: string, history?: string[]) => Promise<string>;
   /** Load/save per-menu argument state from the host configuration. */
@@ -330,8 +330,8 @@ export class TransientEngine {
     const allArgs = [...this.menuArgs(menu, argPool ?? ''), ...args];
     this.close();
     try {
-      await this.hooks.execute(command, allArgs);
-      if (command !== 'display-repository-buffer') await this.hooks.refresh();
+      const result = await this.hooks.execute(command, allArgs);
+      if (command !== 'display-repository-buffer' && result?.refreshed !== true) await this.hooks.refresh();
     } catch (e) {
       this.statusMessage = `error: ${(e as Error).message}`;
     }

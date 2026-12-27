@@ -26,6 +26,41 @@ function makeRepo(): string {
 }
 
 describe('process log entries', () => {
+  it('keeps complete lines and a pending tail across arbitrary chunks', () => {
+    const log = new ProcessLog();
+    const entry = log.begin('shell', ['emit']);
+    log.append(entry, 'first\nsec');
+    expect(entry.output).toEqual(['first']);
+    expect(entry.pendingOutput).toBe('sec');
+    log.append(entry, 'ond\nthird');
+    expect(entry.output).toEqual(['first', 'second']);
+    expect(entry.pendingOutput).toBe('third');
+    log.append(entry, '\n');
+    expect(entry.output).toEqual(['first', 'second', 'third']);
+    expect(entry.pendingOutput).toBe('');
+    log.finish(entry, 0);
+    expect(entry.output).toEqual(['first', 'second', 'third']);
+  });
+
+  it('flushes a final unterminated line exactly once', () => {
+    const log = new ProcessLog();
+    const entry = log.begin('shell', ['emit']);
+    log.append(entry, 'last line');
+    log.finish(entry, 0);
+    log.finish(entry, 0);
+    expect(entry.output).toEqual(['last line']);
+  });
+
+  it('does not replace a UTF-8 code point split between byte chunks', () => {
+    const log = new ProcessLog();
+    const entry = log.begin('shell', ['emit']);
+    const bytes = Buffer.from('π\n', 'utf8');
+    log.append(entry, bytes.subarray(0, 1));
+    log.append(entry, bytes.subarray(1));
+    log.finish(entry, 0);
+    expect(entry.output).toEqual(['π']);
+  });
+
   it('running heading reads `run git <args>`; exit code replaces the marker', async () => {
     const log = new ProcessLog();
     const ctx = new GitContext(process.cwd());

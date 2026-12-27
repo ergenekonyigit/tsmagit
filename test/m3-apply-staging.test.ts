@@ -29,6 +29,16 @@ function rowOf(app: TuiApp, needle: string): number {
 }
 
 describe('Applying (a / v / k)', () => {
+  it('invalid patches do not produce a false Applied success', async () => {
+    const root = makeRepo('invalid-patch');
+    const app = new TuiApp(root);
+    await app.refresh();
+    const ok = await app.run(() => app.ctx.run(['apply', '--whitespace=nowarn', '-'], 'not a patch\n'), 'Applied patch');
+    expect(ok).toBe(false);
+    expect(app.statusMessage).toContain('operation failed (exit');
+    expect(app.statusMessage).not.toContain('Applied patch');
+  });
+
   it('v reverses a staged hunk into the worktree after confirm', async () => {
     const root = makeRepo('reverse');
     fs.writeFileSync(path.join(root, 'f1.txt'), 'CHANGED line0\n' + Array.from({ length: 9 }, (_, i) => `line${i + 1}`).join('\n') + '\n');

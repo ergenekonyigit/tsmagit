@@ -1,19 +1,26 @@
 import { execFileSync, spawn, SpawnOptions } from 'child_process';
 import * as path from 'path';
 import * as fs from 'fs';
+import { constants as osConstants } from 'os';
 import { GIT_GLOBAL_ARGUMENTS } from '../commands/context';
 
 export interface GitResult {
   stdout: string;
   stderr: string;
   code: number;
+  signal?: string;
 }
 
 export interface GitInvocation {
+  program: 'git';
+  repoRoot: string;
+  cwd: string;
+  executable: string;
   args: string[];
   code: number;
   stdout: string;
   stderr: string;
+  signal?: string;
 }
 
 /** Observer for side-effect logging ([MAP:process]); set by the app shell. */
@@ -55,20 +62,43 @@ export function findRepoRoot(startDir?: string): string | undefined {
   }
 }
 
-export function gitRun(repoRoot: string, args: string[], input?: string, executable = 'git'): Promise<GitResult> {
+export type GitRunObserver = (invocation: GitInvocation) => void;
+
+function signalExitCode(signal?: string): number {
+  if (!signal) return 1;
+  const number = osConstants.signals[signal as keyof typeof osConstants.signals];
+  return 128 + (number ?? 1);
+}
+
+export function gitRun(
+  repoRoot: string,
+  args: string[],
+  input?: string,
+  executable = 'git',
+  observer?: GitRunObserver,
+): Promise<GitResult> {
   return new Promise((resolve, reject) => {
     const opts: SpawnOptions = { cwd: repoRoot, env: { ...process.env, GIT_PAGER: 'cat', PAGER: 'cat', GIT_TERMINAL_PROMPT: '0' } };
     const child = spawn(executable, [...GIT_GLOBAL_ARGUMENTS, ...args], opts);
     let stdout = '', stderr = '';
+    let completed = false;
     child.stdout!.on('data', d => (stdout += d));
     child.stderr!.on('data', d => (stderr += d));
     if (input !== undefined) child.stdin!.end(input); else child.stdin!.end();
-    child.on('error', reject);
-    child.on('close', code => {
-      const result = { stdout, stderr, code: code ?? 0 };
-      onGitRun?.({ args, ...result });
+    const finish = (code: number, signal?: string) => {
+      if (completed) return;
+      completed = true;
+      const result = { stdout, stderr, code, ...(signal ? { signal } : {}) };
+      observer?.({ program: 'git', repoRoot, cwd: repoRoot, executable, args, ...result });
       if (code === 0) resolve(result);
       else reject(new GitError(result, args));
+    };
+    child.on('error', error => {
+      stderr ||= error.message;
+      finish(127);
+    });
+    child.on('close', (code, signal) => {
+      finish(code ?? signalExitCode(signal ?? undefined), signal ?? undefined);
     });
   });
 }

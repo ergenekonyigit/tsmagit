@@ -1,7 +1,7 @@
 // Port of edamagit src/commands/statusCommands.ts internalMagitStatus
 import * as fs from 'fs';
 import * as path from 'path';
-import { gitRun } from './runner';
+import { gitRun, GitRunObserver } from './runner';
 import * as TextUtils from './textUtils';
 import { GitTextUtils } from './textUtils';
 import {
@@ -11,15 +11,80 @@ import {
 } from './models';
 
 const maxCommitsAheadBehind = 50;
+const STATUS_DIFF_CONCURRENCY = 8;
 
-export async function getCommit(repoRoot: string, hash: string, executable = 'git'): Promise<Commit> {
-  const { stdout } = await gitRun(repoRoot, ['show', '--no-patch', `--format=${GitTextUtils.logFormat()}`, hash], undefined, executable);
+function splitPorcelainPrefix(record: string, separators: number): { fields: string[]; rest: string } {
+  const fields: string[] = [];
+  let start = 0;
+  for (let i = 0; i < separators; i++) {
+    const space = record.indexOf(' ', start);
+    if (space < 0) return { fields, rest: '' };
+    fields.push(record.slice(start, space));
+    start = space + 1;
+  }
+  return { fields, rest: record.slice(start) };
+}
+
+export interface PorcelainChangeRecord {
+  xy: string;
+  file: string;
+  oldFile?: string;
+}
+
+/** Parse status porcelain v2 records without losing Git's path bytes. */
+export function parsePorcelainV2(output: string): {
+  headers: string[];
+  changes: PorcelainChangeRecord[];
+  untracked: string[];
+} {
+  const headers: string[] = [];
+  const records = output.split('\0').filter(Boolean);
+  const changes: PorcelainChangeRecord[] = [];
+  const untracked: string[] = [];
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i]!;
+    if (record.startsWith('# ')) {
+      headers.push(record);
+    } else if (record.startsWith('1 ')) {
+      const parsed = splitPorcelainPrefix(record, 8);
+      changes.push({ xy: parsed.fields[1] ?? '..', file: parsed.rest });
+    } else if (record.startsWith('2 ')) {
+      const parsed = splitPorcelainPrefix(record, 9);
+      // With -z Git emits destination first and source second, each as its
+      // own NUL-framed path.  This is the inverse of the human format.
+      changes.push({ xy: parsed.fields[1] ?? '..', file: parsed.rest, oldFile: records[++i] });
+    } else if (record.startsWith('u ')) {
+      const parsed = splitPorcelainPrefix(record, 10);
+      changes.push({ xy: parsed.fields[1] ?? 'UU', file: parsed.rest });
+    } else if (record.startsWith('? ')) {
+      untracked.push(record.slice(2));
+    }
+  }
+  return { headers, changes, untracked };
+}
+
+async function orderedMap<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  async function worker(): Promise<void> {
+    while (true) {
+      const index = next++;
+      if (index >= items.length) return;
+      out[index] = await fn(items[index]!);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()));
+  return out;
+}
+
+export async function getCommit(repoRoot: string, hash: string, executable = 'git', observer?: GitRunObserver): Promise<Commit> {
+  const { stdout } = await gitRun(repoRoot, ['show', '--no-patch', `--format=${GitTextUtils.logFormat()}`, hash], undefined, executable, observer);
   return GitTextUtils.parseGitLog(stdout)[0];
 }
 
-async function getRefs(repoRoot: string, executable = 'git'): Promise<Ref[]> {
+async function getRefs(repoRoot: string, executable = 'git', observer?: GitRunObserver): Promise<Ref[]> {
   const refs: Ref[] = [];
-  const { stdout } = await gitRun(repoRoot, ['for-each-ref', '--format=%(refname)%00%(objectname)', '--sort=refname'], undefined, executable);
+  const { stdout } = await gitRun(repoRoot, ['for-each-ref', '--format=%(refname)%00%(objectname)', '--sort=refname'], undefined, executable, observer);
   stdout.replace(/\n$/, '').split('\n').filter(Boolean).forEach(line => {
     const [full, commit] = line.split('\x00');
     if (full.startsWith('refs/heads/')) refs.push({ name: full.slice(11), commit, type: RefType.Head });
@@ -32,9 +97,9 @@ async function getRefs(repoRoot: string, executable = 'git'): Promise<Ref[]> {
   return refs;
 }
 
-async function getStashes(repoRoot: string, executable = 'git'): Promise<Stash[]> {
+async function getStashes(repoRoot: string, executable = 'git', observer?: GitRunObserver): Promise<Stash[]> {
   try {
-    const { stdout } = await gitRun(repoRoot, ['stash', 'list', '--format=%gd%x1f%H%x1f%gs'], undefined, executable);
+    const { stdout } = await gitRun(repoRoot, ['stash', 'list', '--format=%gd%x1f%H%x1f%gs'], undefined, executable, observer);
     return stdout.replace(/\n$/, '').split('\n').filter(Boolean).map(line => {
       const [refName, hash, message] = line.split('\x1f');
       return { index: parseInt(refName.replace(/\D/g, '')), hash, message };
@@ -42,17 +107,17 @@ async function getStashes(repoRoot: string, executable = 'git'): Promise<Stash[]
   } catch { return []; }
 }
 
-async function getLog(repoRoot: string, maxEntries = 256, executable = 'git'): Promise<Commit[]> {
+async function getLog(repoRoot: string, maxEntries = 256, executable = 'git', observer?: GitRunObserver): Promise<Commit[]> {
   try {
     const { stdout } = await gitRun(repoRoot,
-      ['log', `--max-count=${maxEntries}`, '--format=' + GitTextUtils.logFormat()], undefined, executable);
+      ['log', `--max-count=${maxEntries}`, '--format=' + GitTextUtils.logFormat()], undefined, executable, observer);
     return GitTextUtils.parseGitLog(stdout);
   } catch { return []; }
 }
 
-async function diffFile(repoRoot: string, args: string[], executable = 'git'): Promise<string | undefined> {
+async function diffFile(repoRoot: string, args: string[], executable = 'git', observer?: GitRunObserver): Promise<string | undefined> {
   try {
-    const { stdout } = await gitRun(repoRoot, [...args], undefined, executable);
+    const { stdout } = await gitRun(repoRoot, [...args], undefined, executable, observer);
     return stdout;
   } catch { return undefined; }
 }
@@ -64,38 +129,49 @@ function toMagitChange(root: string, file: string, status: ChangeStatus, diff?: 
   };
 }
 
-async function getCommitRange(repoRoot: string, from: string, to: string, maxResults: number, executable = 'git'): Promise<MagitCommitList> {
+async function getCommitRange(repoRoot: string, from: string, to: string, maxResults: number, executable = 'git', observer?: GitRunObserver): Promise<MagitCommitList> {
   let out: string;
   try {
-    ({ stdout: out } = await gitRun(repoRoot, ['log', '--format=format:%H', `${from}..${to}`, '-n', String(maxResults + 1)], undefined, executable));
+    ({ stdout: out } = await gitRun(repoRoot, ['log', '--format=format:%H', `${from}..${to}`, '-n', String(maxResults + 1)], undefined, executable, observer));
   } catch { return { commits: [], truncated: false }; }
   const hashes = out.trim() ? out.trim().split('\n') : [];
+  const selected = hashes.slice(0, maxResults);
+  let commits: Commit[] = [];
+  if (selected.length > 0) {
+    try {
+      const result = await gitRun(repoRoot,
+        ['show', '--no-patch', `--format=${GitTextUtils.logFormat()}`, ...selected], undefined, executable, observer);
+      commits = GitTextUtils.parseGitLog(result.stdout);
+      const byHash = new Map(commits.map(commit => [commit.hash, commit]));
+      commits = selected.map(hash => byHash.get(hash)).filter((commit): commit is Commit => commit !== undefined);
+    } catch { commits = []; }
+  }
   return {
-    commits: await Promise.all(hashes.slice(0, maxResults).map(h => getCommit(repoRoot, h, executable))),
+    commits,
     truncated: hashes.length > maxResults
   };
 }
 
-async function upstreamStatus(repoRoot: string, HEAD: MagitBranch, kind: 'upstream' | 'pushRemote', executable = 'git'): Promise<MagitUpstreamRef | undefined> {
+async function upstreamStatus(repoRoot: string, HEAD: MagitBranch, kind: 'upstream' | 'pushRemote', executable = 'git', refs?: Ref[], observer?: GitRunObserver): Promise<MagitUpstreamRef | undefined> {
   try {
     let remoteName: string | undefined;
     if (kind === 'upstream') remoteName = HEAD.upstream?.remote;
-    else remoteName = await getConfig(repoRoot, `branch.${HEAD.name}.pushRemote`, executable)
-      ?? (await getConfig(repoRoot, 'remote.pushDefault', executable));
+    else remoteName = await getConfig(repoRoot, `branch.${HEAD.name}.pushRemote`, executable, observer)
+      ?? (await getConfig(repoRoot, 'remote.pushDefault', executable, observer));
     if (!remoteName || !HEAD.name) return undefined;
     const fullRef = `${remoteName}/${HEAD.name}`;
-    const refs = await getRefs(repoRoot, executable);
-    const refCommit = refs.find(r => r.type === RefType.RemoteHead && r.name === fullRef)?.commit;
+    const availableRefs = refs ?? await getRefs(repoRoot, executable, observer);
+    const refCommit = availableRefs.find(r => r.type === RefType.RemoteHead && r.name === fullRef)?.commit;
     if (!refCommit) return undefined;
-    const ahead = await getCommitRange(repoRoot, fullRef, HEAD.name!, maxCommitsAheadBehind, executable);
-    const behind = await getCommitRange(repoRoot, HEAD.name!, fullRef, maxCommitsAheadBehind, executable);
+    const ahead = await getCommitRange(repoRoot, fullRef, HEAD.name!, maxCommitsAheadBehind, executable, observer);
+    const behind = await getCommitRange(repoRoot, HEAD.name!, fullRef, maxCommitsAheadBehind, executable, observer);
     return { remote: remoteName, name: HEAD.name!, hash: refCommit, ahead, behind };
   } catch { return undefined; }
 }
 
-export async function getConfig(repoRoot: string, key: string, executable = 'git'): Promise<string | undefined> {
+export async function getConfig(repoRoot: string, key: string, executable = 'git', observer?: GitRunObserver): Promise<string | undefined> {
   try {
-    const { stdout } = await gitRun(repoRoot, ['config', key], undefined, executable);
+    const { stdout } = await gitRun(repoRoot, ['config', key], undefined, executable, observer);
     return stdout.replace(/\n$/, '');
   } catch { return undefined; }
 }
@@ -106,19 +182,19 @@ function readIfExists(file: string): string | undefined {
 
 /** Resolve repository metadata through Git so linked worktrees and submodules
  * use their actual gitdir instead of assuming `<worktree>/.git` is a folder. */
-async function gitPath(root: string, name: string, executable = 'git'): Promise<string> {
-  const { stdout } = await gitRun(root, ['rev-parse', '--git-path', name], undefined, executable);
+async function gitPath(root: string, name: string, executable = 'git', observer?: GitRunObserver): Promise<string> {
+  const { stdout } = await gitRun(root, ['rev-parse', '--git-path', name], undefined, executable, observer);
   const resolved = stdout.trim();
   if (!resolved) throw new Error(`git returned no path for ${name}`);
   return path.isAbsolute(resolved) ? resolved : path.resolve(root, resolved);
 }
 
-async function mergingStatus(root: string, executable = 'git'): Promise<ReturnType<typeof Object> | undefined> {
+async function mergingStatus(root: string, executable = 'git', observer?: GitRunObserver): Promise<ReturnType<typeof Object> | undefined> {
   let mergeHeadPath: string;
   let mergeMsgPath: string;
   try {
     [mergeHeadPath, mergeMsgPath] = await Promise.all([
-      gitPath(root, 'MERGE_HEAD', executable), gitPath(root, 'MERGE_MSG', executable),
+      gitPath(root, 'MERGE_HEAD', executable, observer), gitPath(root, 'MERGE_MSG', executable, observer),
     ]);
   } catch { return undefined; }
   const mergeHeadText = readIfExists(mergeHeadPath);
@@ -129,8 +205,8 @@ async function mergingStatus(root: string, executable = 'git'): Promise<ReturnTy
       const [mergeHeadCommit, mergingBranches] = parsed;
       let commits: Commit[] = [];
       try {
-        const { stdout } = await gitRun(root, ['rev-list', `HEAD..${mergeHeadCommit}`], undefined, executable);
-        commits = (await Promise.all(stdout.replace(/\n$/, '').split('\n').filter(Boolean).map(c => getCommit(root, c, executable))));
+        const { stdout } = await gitRun(root, ['rev-list', `HEAD..${mergeHeadCommit}`], undefined, executable, observer);
+        commits = (await Promise.all(stdout.replace(/\n$/, '').split('\n').filter(Boolean).map(c => getCommit(root, c, executable, observer))));
       } catch { }
       return { mergingBranches, commits };
     }
@@ -138,12 +214,12 @@ async function mergingStatus(root: string, executable = 'git'): Promise<ReturnTy
   return undefined;
 }
 
-async function rebasingStatus(root: string, executable = 'git'): Promise<any> {
+async function rebasingStatus(root: string, executable = 'git', observer?: GitRunObserver): Promise<any> {
   let rebaseApply: string;
   let rebaseMerge: string;
   try {
     [rebaseApply, rebaseMerge] = await Promise.all([
-      gitPath(root, 'rebase-apply', executable), gitPath(root, 'rebase-merge', executable),
+      gitPath(root, 'rebase-apply', executable, observer), gitPath(root, 'rebase-merge', executable, observer),
     ]);
   } catch { return undefined; }
   // an `applying` marker means git am, not a rebase (magit distinguishes too)
@@ -185,37 +261,37 @@ async function rebasingStatus(root: string, executable = 'git'): Promise<any> {
   };
 }
 
-async function sequencerStatus(root: string, kind: 'cherry' | 'revert', executable = 'git'): Promise<any> {
+async function sequencerStatus(root: string, kind: 'cherry' | 'revert', executable = 'git', observer?: GitRunObserver): Promise<any> {
   let seqDir: string;
-  try { seqDir = await gitPath(root, 'sequencer', executable); } catch { return undefined; }
+  try { seqDir = await gitPath(root, 'sequencer', executable, observer); } catch { return undefined; }
   const todoText = readIfExists(path.join(seqDir, 'todo'));
   const headText = readIfExists(path.join(seqDir, 'head'));
   if (!todoText && !headText) return undefined;
   let commits: Commit[] = [];
   try {
     if (headText) {
-      const hashes = (await gitRun(root, ['rev-list', `${headText.trim()}..HEAD`], undefined, executable)).stdout;
-      commits = await Promise.all(hashes.split('\n').filter(Boolean).map(h => getCommit(root, h, executable)));
+      const hashes = (await gitRun(root, ['rev-list', `${headText.trim()}..HEAD`], undefined, executable, observer)).stdout;
+      commits = await Promise.all(hashes.split('\n').filter(Boolean).map(h => getCommit(root, h, executable, observer)));
     }
   } catch { }
   return { commits };
 }
 
-async function amStatus(root: string, executable = 'git'): Promise<MagitAmState | undefined> {
+async function amStatus(root: string, executable = 'git', observer?: GitRunObserver): Promise<MagitAmState | undefined> {
   let rebaseApply: string;
-  try { rebaseApply = await gitPath(root, 'rebase-apply', executable); } catch { return undefined; }
+  try { rebaseApply = await gitPath(root, 'rebase-apply', executable, observer); } catch { return undefined; }
   if (!fs.existsSync(path.join(rebaseApply, 'applying'))) return undefined;
   const last = parseInt(readIfExists(path.join(rebaseApply, 'last')) ?? '0');
   const next = parseInt(readIfExists(path.join(rebaseApply, 'next')) ?? '1');
   return { total: Number.isFinite(last) ? last : undefined, done: Math.max(0, next - 1) };
 }
 
-async function bisectingStatus(root: string, executable = 'git'): Promise<any> {
+async function bisectingStatus(root: string, executable = 'git', observer?: GitRunObserver): Promise<any> {
   let bisectLogPath: string;
   let bisectTermsPath: string;
   try {
     [bisectLogPath, bisectTermsPath] = await Promise.all([
-      gitPath(root, 'BISECT_LOG', executable), gitPath(root, 'BISECT_TERMS', executable),
+      gitPath(root, 'BISECT_LOG', executable, observer), gitPath(root, 'BISECT_TERMS', executable, observer),
     ]);
   } catch { return undefined; }
   const bisectLog = readIfExists(bisectLogPath);
@@ -248,7 +324,7 @@ async function bisectingStatus(root: string, executable = 'git'): Promise<any> {
   const goodTip = [...goods].pop();
   if (badTip && goodTip) {
     try {
-      const r = await gitRun(root, ['rev-list', '--count', `${goodTip}..${badTip}`], undefined, executable);
+      const r = await gitRun(root, ['rev-list', '--count', `${goodTip}..${badTip}`], undefined, executable, observer);
       remaining = parseInt(r.stdout.trim()) || 0;
     } catch { /* keep undefined */ }
   }
@@ -267,10 +343,10 @@ function lastMarked(logLines: string[], term: string): string | undefined {
   return undefined;
 }
 
-async function moduleInfos(root: string, executable = 'git'): Promise<ModuleInfo[]> {
+async function moduleInfos(root: string, executable = 'git', observer?: GitRunObserver, moduleText?: string): Promise<ModuleInfo[]> {
   const modulesFile = path.join(root, '.gitmodules');
   if (!fs.existsSync(modulesFile)) return [];
-  const text = fs.readFileSync(modulesFile, 'utf8');
+  const text = moduleText ?? fs.readFileSync(modulesFile, 'utf8');
   const infos: ModuleInfo[] = [];
   const sectionRe = /\[submodule "([^"]+)"\]([^\[]*)/g;
   let m: RegExpExecArray | null;
@@ -283,10 +359,10 @@ async function moduleInfos(root: string, executable = 'git'): Promise<ModuleInfo
     let branch: string | undefined;
     let describe: string | undefined;
     try {
-      branch = (await gitRun(root, ['-C', p, 'branch', '--show-current'], undefined, executable)).stdout.trim() || undefined;
+      branch = (await gitRun(root, ['-C', p, 'branch', '--show-current'], undefined, executable, observer)).stdout.trim() || undefined;
     } catch { /* missing checkout */ }
     try {
-      describe = (await gitRun(root, ['-C', p, 'describe', '--always', '--dirty'], undefined, executable)).stdout.trim() || undefined;
+      describe = (await gitRun(root, ['-C', p, 'describe', '--always', '--dirty'], undefined, executable, observer)).stdout.trim() || undefined;
     } catch { /* keep undefined */ }
     infos.push({ name, path: p, branch, describe });
   }
@@ -298,14 +374,16 @@ export interface StatusOptions {
   untrackedFiles?: 'no' | 'normal' | 'all';
   /** Git executable override used by foreign/linked worktree status probes. */
   executable?: string;
+  observer?: GitRunObserver;
 }
 
 export async function internalMagitStatus(root: string, opts: StatusOptions = {}): Promise<MagitRepository> {
   const executable = opts.executable ?? 'git';
+  const observer = opts.observer;
   // porcelain v2 gives index/worktree/merge/untracked states at once
-  const statusArgs = ['status', '--porcelain=v2', '--branch'];
+  const statusArgs = ['status', '--porcelain=v2', '--branch', '-z'];
   statusArgs.push(`--untracked-files=${opts.untrackedFiles ?? 'all'}`);
-  const { stdout: statusOut } = await gitRun(root, statusArgs, undefined, executable);
+  const { stdout: statusOut } = await gitRun(root, statusArgs, undefined, executable, observer);
 
   const repo: MagitRepository = {
     root,
@@ -334,7 +412,8 @@ export async function internalMagitStatus(root: string, opts: StatusOptions = {}
   const wtFiles: Array<{ file: string, status: ChangeStatus, orig?: string }> = [];
   const idxFiles: Array<{ file: string, status: ChangeStatus, orig?: string }> = [];
 
-  for (const line of statusOut.split('\n')) {
+  const parsedStatus = parsePorcelainV2(statusOut);
+  for (const line of parsedStatus.headers) {
     if (line.startsWith('# branch.head ')) {
       const h = line.slice('# branch.head '.length);
       branchName = h === '(detached)' ? undefined : h;
@@ -343,14 +422,12 @@ export async function internalMagitStatus(root: string, opts: StatusOptions = {}
     else if (line.startsWith('# branch.ab ')) {
       const m = /\+(\d+) -(\d+)/.exec(line);
       if (m) { ahead = parseInt(m[1]); behind = parseInt(m[2]); }
-    } else if (line.startsWith('1 ') || line.startsWith('2 ')) {
-      const fields = line.split(' ');
-      const xy = fields[1];
-      const fileFieldIdx = line.startsWith('2 ') ? 9 : 8;
-      const rest = line.split(' ').slice(fileFieldIdx).join(' ');
-      let file = rest, orig: string | undefined;
-      const renameSplit = rest.split('\t');
-      if (renameSplit.length > 1) { orig = renameSplit[0]; file = renameSplit[1]; }
+    }
+  }
+  for (const record of parsedStatus.changes) {
+      const xy = record.xy;
+      const file = record.file;
+      const orig = record.oldFile;
       const x = xy[0], y = xy[1];
       const st = (c: string) => (c === '.' ? undefined : c as ChangeStatus);
       const xst = st(x), yst = st(y);
@@ -361,32 +438,29 @@ export async function internalMagitStatus(root: string, opts: StatusOptions = {}
         if (xst) idxFiles.push({ file, status: xst, orig });
       }
       abHash = undefined;
-    } else if (line.startsWith('u ')) {
-      // u XY sub m1 m2 m3 mW h1 h2 h3 <path>
-      const parts = line.split(' ');
-      const file = parts.slice(10).join(' ');
-      repo.mergeChanges.push(toMagitChange(root, file, ChangeStatus.Unmerged));
-    } else if (line.startsWith('? ')) {
-      repo.untrackedFiles.push({ file: line.slice(2), status: ChangeStatus.Untracked });
     }
+  for (const file of parsedStatus.untracked) {
+    repo.untrackedFiles.push({ file, status: ChangeStatus.Untracked });
   }
 
   void abHash;
 
   // diffs per file
-  await Promise.all(wtFiles.map(async f => {
+  const wtChanges = await orderedMap(wtFiles, STATUS_DIFF_CONCURRENCY, async f => {
     const diff = f.status === ChangeStatus.Untracked
       ? undefined
-      : await diffFile(root, ['diff', '--no-color', '--unified=3', '--', f.file], executable);
-    repo.workingTreeChanges.push(toMagitChange(root, f.file, f.status, diff, f.orig));
-  }));
-  await Promise.all(idxFiles.map(async f => {
-    const diff = await diffFile(root, ['diff', '--cached', '--no-color', '--', f.file], executable);
-    repo.indexChanges.push(toMagitChange(root, f.file, f.status, diff, f.orig));
-  }));
+      : await diffFile(root, ['diff', '--no-color', '--unified=3', '--', f.file], executable, observer);
+    return toMagitChange(root, f.file, f.status, diff, f.orig);
+  });
+  const idxChanges = await orderedMap(idxFiles, STATUS_DIFF_CONCURRENCY, async f => {
+    const diff = await diffFile(root, ['diff', '--cached', '--no-color', '--', f.file], executable, observer);
+    return toMagitChange(root, f.file, f.status, diff, f.orig);
+  });
+  repo.workingTreeChanges.push(...wtChanges);
+  repo.indexChanges.push(...idxChanges);
 
   // HEAD details
-  repo.refs = await getRefs(root, executable);
+  repo.refs = await getRefs(root, executable, observer);
   repo.branches = repo.refs.filter(r => r.type === RefType.Head);
   repo.tags = repo.refs.filter(r => r.type === RefType.Tag);
 
@@ -395,13 +469,13 @@ export async function internalMagitStatus(root: string, opts: StatusOptions = {}
 
   if (branchName) {
     const HEAD: MagitBranch = { name: branchName, type: RefType.Head, commit: headCommit, ahead, behind };
-    try { HEAD.commitDetails = await getCommit(root, headCommit!, executable); } catch { }
+    try { HEAD.commitDetails = await getCommit(root, headCommit!, executable, observer); } catch { }
     if (upstreamName) {
       const slash = upstreamName.indexOf('/');
       HEAD.upstream = {
         remote: upstreamName.slice(0, slash),
         name: upstreamName.slice(slash + 1),
-        rebase: (await getConfig(root, `branch.${branchName}.rebase`, executable)) === 'true'
+        rebase: (await getConfig(root, `branch.${branchName}.rebase`, executable, observer)) === 'true'
       };
       const upCommit = repo.refs.find(r => r.type === RefType.RemoteHead && r.name === upstreamName)?.commit;
       if (upCommit) HEAD.upstream.hash = upCommit;
@@ -412,35 +486,37 @@ export async function internalMagitStatus(root: string, opts: StatusOptions = {}
     // fetch ahead/behind commit lists in parallel-ish
     const tasks: Promise<void>[] = [];
     if (HEAD.upstream && (ahead > 0)) {
-      tasks.push(getCommitRange(root, `${upstreamName}`, branchName, maxCommitsAheadBehind, executable)
+      tasks.push(getCommitRange(root, `${upstreamName}`, branchName, maxCommitsAheadBehind, executable, observer)
         .then(l => { repo.unpushedCommits = l.commits; if (HEAD.upstream) HEAD.upstream.ahead = l; }));
     }
     if (HEAD.upstream && (behind > 0)) {
-      tasks.push(getCommitRange(root, branchName, `${upstreamName}`, maxCommitsAheadBehind, executable)
+      tasks.push(getCommitRange(root, branchName, `${upstreamName}`, maxCommitsAheadBehind, executable, observer)
         .then(l => { repo.untrackedFiles; repo.unpulledCommits = l.commits; if (HEAD.upstream) HEAD.upstream.behind = l; }));
     }
     await Promise.all(tasks);
-    HEAD.pushRemote = await upstreamStatus(root, HEAD, 'pushRemote', executable);
+    HEAD.pushRemote = await upstreamStatus(root, HEAD, 'pushRemote', executable, repo.refs, observer);
   }
 
   repo.headCommit = headCommit;
 
-  repo.stashes = await getStashes(root, executable);
-  repo.log = headCommit ? await getLog(root, 256, executable) : [];
-  repo.mergingState = await mergingStatus(root, executable);
-  repo.rebasingState = await rebasingStatus(root, executable);
-  repo.amState = await amStatus(root, executable);
+  repo.stashes = await getStashes(root, executable, observer);
+  repo.log = headCommit ? await getLog(root, 256, executable, observer) : [];
+  repo.mergingState = await mergingStatus(root, executable, observer);
+  repo.rebasingState = await rebasingStatus(root, executable, observer);
+  repo.amState = await amStatus(root, executable, observer);
   if (!repo.rebasingState && !repo.amState) {
     // sequencer dirs only matter when no rebase/am is running
-    repo.cherryPickingState = await sequencerStatus(root, 'cherry', executable);
-    repo.revertingState = await sequencerStatus(root, 'revert', executable);
+    repo.cherryPickingState = await sequencerStatus(root, 'cherry', executable, observer);
+    repo.revertingState = await sequencerStatus(root, 'revert', executable, observer);
   }
-  repo.bisectState = await bisectingStatus(root, executable);
-  repo.modules = await moduleInfos(root, executable);
+  repo.bisectState = await bisectingStatus(root, executable, observer);
+  const modulesFile = path.join(root, '.gitmodules');
+  const moduleText = fs.existsSync(modulesFile) ? fs.readFileSync(modulesFile, 'utf8') : undefined;
+  repo.modules = await moduleInfos(root, executable, observer, moduleText);
 
   // worktrees (magit-insert-worktrees analog; hook inserts only when >1)
   try {
-    const wt = await gitRun(root, ['worktree', 'list', '--porcelain'], undefined, executable);
+    const wt = await gitRun(root, ['worktree', 'list', '--porcelain'], undefined, executable, observer);
     const infos: WorktreeInfo[] = [];
     let cur: WorktreeInfo | undefined;
     for (const line of wt.stdout.split('\n')) {
@@ -460,7 +536,7 @@ export async function internalMagitStatus(root: string, opts: StatusOptions = {}
   // cherry markers for the status log sections (patch-id equivalence)
   if (repo.HEAD?.upstream && repo.unpushedCommits.length > 0) {
     try {
-      const { stdout } = await gitRun(root, ['cherry', '-v', `${upstreamName}`, branchName!], undefined, executable);
+      const { stdout } = await gitRun(root, ['cherry', '-v', `${upstreamName}`, branchName!], undefined, executable, observer);
       const markers: Record<string, '+' | '-'> = {};
       for (const line of stdout.split('\n').filter(Boolean)) {
         const marker = line.startsWith('+') ? '+' : '-';
@@ -473,7 +549,7 @@ export async function internalMagitStatus(root: string, opts: StatusOptions = {}
 
   // remotes
   try {
-    const { stdout: remotesOut } = await gitRun(root, ['remote', '-v'], undefined, executable);
+    const { stdout: remotesOut } = await gitRun(root, ['remote', '-v'], undefined, executable, observer);
     const seen = new Map<string, MagitRemote>();
     remotesOut.split('\n').filter(Boolean).forEach(line => {
       const [name, urlAndKind] = line.split('\t');
@@ -491,22 +567,20 @@ export async function internalMagitStatus(root: string, opts: StatusOptions = {}
     repo.remoteName = repo.HEAD?.upstream?.remote ?? repo.remotes[0]?.name;
   } catch { }
 
-  repo.userName = await getConfig(root, 'user.name', executable);
+  repo.userName = await getConfig(root, 'user.name', executable, observer);
 
   // submodules
-  const modulesFile = path.join(root, '.gitmodules');
-  if (fs.existsSync(modulesFile)) {
-    const text = fs.readFileSync(modulesFile, 'utf8');
-    const matches = text.matchAll(/\[submodule "([^"]+)"\]/g);
+  if (moduleText !== undefined) {
+    const matches = moduleText.matchAll(/\[submodule "([^"]+)"\]/g);
     for (const m of matches) repo.submodules.push(m[1]);
   }
 
   return repo;
 }
 
-async function safeRevParse(root: string, rev: string, executable = 'git'): Promise<string | undefined> {
+async function safeRevParse(root: string, rev: string, executable = 'git', observer?: GitRunObserver): Promise<string | undefined> {
   try {
-    const { stdout } = await gitRun(root, ['rev-parse', rev], undefined, executable);
+    const { stdout } = await gitRun(root, ['rev-parse', rev], undefined, executable, observer);
     return stdout.trim();
   } catch { return undefined; }
 }

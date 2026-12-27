@@ -2,6 +2,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { GitContext } from './context';
+import { createTemporaryIndex, metadataExists } from '../git/repositoryPaths';
 
 // ---- merge (magit-merge.el) ----
 export function mergePlain(ctx: GitContext, ref: string, extra: string[] = []): number {
@@ -91,7 +92,7 @@ export function revertCommits(ctx: GitContext, hashes: string[], noCommit = fals
 /** The active sequencer: REVERT_HEAD means a revert is running [BUGFIX:
  * skip used to always issue `cherry-pick --skip` even mid-revert]. */
 export function activeSequencer(ctx: GitContext): 'revert' | 'cherry-pick' {
-  if (fs.existsSync(path.join(ctx.repoRoot, '.git', 'REVERT_HEAD'))) return 'revert';
+  if (metadataExists(ctx, 'REVERT_HEAD')) return 'revert';
   return 'cherry-pick';
 }
 
@@ -184,19 +185,22 @@ export function resetIndex(ctx: GitContext, ref: string): number {
  * --force out of a TEMP index seeded from COMMIT; HEAD and index stay.
  * Files tracked now but absent from COMMIT are removed from the disk. */
 export function resetWorktree(ctx: GitContext, ref: string): number {
-  const tmp = path.join(ctx.repoRoot, '.git', 'tsmagit-reset-worktree-index');
-  try { fs.rmSync(tmp, { force: true }); } catch { /* fresh */ }
-  if (ctx.run(['read-tree', ref], undefined, { env: { GIT_INDEX_FILE: tmp } }).code !== 0) return 1;
-  const r = ctx.run(['checkout-index', '--all', '--force'], undefined, { env: { GIT_INDEX_FILE: tmp } });
-  // drop files present in the current index but not in the target tree
-  const target = new Set(ctx.run(['ls-tree', '-r', '--name-only', ref]).stdout.split('\n'));
-  for (const f of ctx.run(['ls-files']).stdout.split('\n').map(s => s.trim())) {
-    if (f && !target.has(f)) {
-      try { fs.rmSync(path.join(ctx.repoRoot, f), { force: true }); } catch { /* best effort */ }
+  const temporary = createTemporaryIndex(ctx, 'tsmagit-reset-worktree-index');
+  if (!temporary) return 1;
+  try {
+    if (ctx.run(['read-tree', ref], undefined, { env: { GIT_INDEX_FILE: temporary.path } }).code !== 0) return 1;
+    const r = ctx.run(['checkout-index', '--all', '--force'], undefined, { env: { GIT_INDEX_FILE: temporary.path } });
+    // drop files present in the current index but not in the target tree
+    const target = new Set(ctx.run(['ls-tree', '-r', '--name-only', ref]).stdout.split('\n').filter(Boolean));
+    for (const f of ctx.run(['ls-files']).stdout.split('\n').map(s => s.trim())) {
+      if (f && !target.has(f)) {
+        try { fs.rmSync(path.join(ctx.repoRoot, f), { force: true }); } catch { /* best effort */ }
+      }
     }
+    return r.code;
+  } finally {
+    temporary.cleanup();
   }
-  try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
-  return r.code;
 }
 
 export function checkoutFile(ctx: GitContext, file: string, from = 'HEAD'): number {

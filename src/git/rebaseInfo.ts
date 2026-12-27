@@ -5,9 +5,9 @@
 // gone; faces map to color coding (stop=green, part=yellow, head=blue,
 // drop=red, done/onto=gray).
 import * as fs from 'fs';
-import * as path from 'path';
 import { GitContext } from '../commands/context';
 import { worktreeTree } from './stash';
+import { gitMetadataPath } from './repositoryPaths';
 
 export type SequenceFace = 'pick' | 'stop' | 'part' | 'head' | 'drop' | 'done' | 'onto';
 
@@ -23,9 +23,11 @@ export interface RebaseSequenceInfo {
   onto?: { hash: string };
 }
 
-function fileLine(root: string, rel: string): string | undefined {
+function fileLine(ctx: GitContext, rel: string): string | undefined {
   try {
-    const t = fs.readFileSync(path.join(root, '.git', rel), 'utf8');
+    const target = gitMetadataPath(ctx, rel);
+    if (!target) return undefined;
+    const t = fs.readFileSync(target, 'utf8');
     return t.split('\n')[0]?.trim() || undefined;
   } catch { return undefined; }
 }
@@ -63,16 +65,19 @@ export function computeRebaseRelations(
 ): RebaseSequenceInfo | undefined {
   const dir = opts.interactive ? 'rebase-merge' : 'rebase-apply';
   const root = ctx.repoRoot;
-  if (!fs.existsSync(path.join(root, '.git', dir))) return undefined;
-  const stopRaw = fileLine(root, `${dir}/stopped-sha`)
-    ?? fileLine(root, `${dir}/original-commit`);
-  const ontoRef = fileLine(root, `${dir}/onto`);
+  const rebaseDir = gitMetadataPath(ctx, dir);
+  if (!rebaseDir || !fs.existsSync(rebaseDir)) return undefined;
+  const stopRaw = fileLine(ctx, `${dir}/stopped-sha`)
+    ?? fileLine(ctx, `${dir}/original-commit`);
+  const ontoRef = fileLine(ctx, `${dir}/onto`);
   const onto = ontoRef ? ctx.revParse(ontoRef) : ctx.revParse('HEAD');
   const head = ctx.revParse('HEAD')!;
   // original hash of the currently rewritten commit (last done-file entry)
   let origHash: string | undefined;
   try {
-    const doneText = fs.readFileSync(path.join(root, '.git', dir, 'done'), 'utf8')
+    const donePath = gitMetadataPath(ctx, `${dir}/done`);
+    if (!donePath) throw new Error('missing rebase done file');
+    const doneText = fs.readFileSync(donePath, 'utf8')
       .split('\n').filter(Boolean);
     for (let i = doneText.length - 1; i >= 0; i--) {
       const m = /^(?:pick|reword|edit|squash|fixup)\s+(\S+)/.exec(doneText[i]!);

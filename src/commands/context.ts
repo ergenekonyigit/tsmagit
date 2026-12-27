@@ -3,6 +3,7 @@
 import { execFileSync, spawn, SpawnSyncOptionsWithStringEncoding } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import { constants as osConstants } from 'os';
 
 export interface RunResult {
   code: number;
@@ -23,12 +24,22 @@ export const GIT_GLOBAL_ARGUMENTS: string[] = [
   '-c', 'diff.mnemonicPrefix=false',
 ];
 
+function signalExitCode(signal?: string | null): number {
+  if (!signal) return 1;
+  const number = osConstants.signals[signal as keyof typeof osConstants.signals];
+  return 128 + (number ?? 1);
+}
+
 export interface InvocationRecord {
   program: 'git' | 'shell';
   args: string[];
   code: number;
   stdout: string;
   stderr: string;
+  repoRoot: string;
+  cwd: string;
+  executable?: string;
+  signal?: string;
 }
 
 export class GitContext {
@@ -41,9 +52,10 @@ export class GitContext {
 
   /** Run git synchronously (TUI is single-action at a time). */
   run(args: string[], input?: string, opts?: { cwd?: string; env?: Record<string, string> }): RunResult {
+    const actualCwd = opts?.cwd ?? this.repoRoot;
     try {
       const o: SpawnSyncOptionsWithStringEncoding = {
-        cwd: opts?.cwd ?? this.repoRoot,
+        cwd: actualCwd,
         encoding: 'utf8',
         input: input ?? '',
         maxBuffer: 64 * 1024 * 1024,
@@ -51,12 +63,12 @@ export class GitContext {
       };
       const r = execFileSync(this.executable, [...GIT_GLOBAL_ARGUMENTS, ...args], o);
       const res = { code: 0, stdout: r ?? '', stderr: '' };
-      this.invocationObserver?.({ program: 'git', args, ...res });
+      this.invocationObserver?.({ program: 'git', args, ...res, repoRoot: this.repoRoot, cwd: actualCwd, executable: this.executable });
       return res;
     } catch (e) {
       const err = e as { status?: number; stdout?: string; stderr?: string; message?: string };
       const res = { code: err.status ?? 1, stdout: err.stdout ?? '', stderr: err.stderr ?? err.message ?? 'failed' };
-      this.invocationObserver?.({ program: 'git', args, ...res });
+      this.invocationObserver?.({ program: 'git', args, ...res, repoRoot: this.repoRoot, cwd: actualCwd, executable: this.executable });
       return res;
     }
   }
@@ -66,12 +78,12 @@ export class GitContext {
     try {
       const r = execFileSync('sh', ['-c', cmd], { cwd: cwd ?? this.repoRoot, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
       const res = { code: 0, stdout: r ?? '', stderr: '' };
-      this.invocationObserver?.({ program: 'shell', args: [cmd], ...res });
+      this.invocationObserver?.({ program: 'shell', args: [cmd], ...res, repoRoot: this.repoRoot, cwd: cwd ?? this.repoRoot });
       return res;
     } catch (e) {
       const err = e as { status?: number; stdout?: string; stderr?: string };
       const res = { code: err.status ?? 1, stdout: err.stdout ?? '', stderr: err.stderr ?? '' };
-      this.invocationObserver?.({ program: 'shell', args: [cmd], ...res });
+      this.invocationObserver?.({ program: 'shell', args: [cmd], ...res, repoRoot: this.repoRoot, cwd: cwd ?? this.repoRoot });
       return res;
     }
   }
@@ -84,7 +96,7 @@ export class GitContext {
         cwd: this.repoRoot,
         env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...opts?.env },
       });
-      child.on('close', c => resolve(c ?? 0));
+      child.on('close', (code, signal) => resolve(code ?? signalExitCode(signal)));
       child.on('error', () => resolve(127));
     });
   }

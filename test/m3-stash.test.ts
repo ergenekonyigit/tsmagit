@@ -58,6 +58,22 @@ describe('Stashing: snapshot semantics (audit §6)', () => {
     expect(g(root, 'stash list').trim()).not.toBe('');
   });
 
+  it('snapshot-both works from a linked worktree without touching its real index', async () => {
+    const root = makeRepo('snap-linked');
+    const linked = path.join(os.tmpdir(), `tsmagit-m3s-linked-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    execSync(`git -C ${root} worktree add -q -b linked-snapshot ${linked}`);
+    try {
+      fs.appendFileSync(path.join(linked, 'f1.txt'), 'linked wip\n');
+      const app = new TuiApp(linked);
+      const before = fs.readFileSync(path.join(linked, 'f1.txt'), 'utf8');
+      expect(snapshotStash(app.ctx, 'both')).toBe(0);
+      expect(fs.readFileSync(path.join(linked, 'f1.txt'), 'utf8')).toBe(before);
+      expect(g(linked, 'stash list')).toContain('WIP on linked-snapshot');
+    } finally {
+      try { execSync(`git -C ${root} worktree remove --force ${linked}`); } catch { /* best effort */ }
+    }
+  });
+
   it('applying a snapshot restores the recorded state', async () => {
     const root = makeRepo('snapapply');
     fs.appendFileSync(path.join(root, 'f1.txt'), 'wip\n');
